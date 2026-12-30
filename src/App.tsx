@@ -302,8 +302,26 @@ function AgendaApp() {
       await setPersistence(auth, tempMode ? browserSessionPersistence : browserLocalPersistence);
       setTempModeFlagged(tempMode);
       await signInWithPopup(auth, googleProvider);
-    } catch {
+    } catch (err) {
       setTempModeFlagged(false);
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError(null);
+        return;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          'Este dominio no está autorizado en Firebase. Agrégalo en Authentication → Settings → Authorized domains.',
+        );
+        return;
+      }
+      if (code === 'auth/operation-not-allowed') {
+        setAuthError('El proveedor de Google no está habilitado en Firebase Authentication.');
+        return;
+      }
       setAuthError('No se pudo completar el inicio de sesión. Intenta nuevamente.');
     }
   };
