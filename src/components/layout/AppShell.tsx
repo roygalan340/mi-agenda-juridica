@@ -10,6 +10,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  MonitorSmartphone,
   Scale,
   Search,
   Settings,
@@ -49,8 +50,7 @@ interface AppShellProps {
   urgentDeadlinesCount: number;
   onOpenSearch: () => void;
   onLockDesk?: () => void;
-  tempSessionMinutesLeft?: number | null;
-  onEndTempSession?: () => void;
+  linkedDevice?: boolean;
   children: ReactNode;
 }
 
@@ -61,8 +61,7 @@ export function AppShell({
   urgentDeadlinesCount,
   onOpenSearch,
   onLockDesk,
-  tempSessionMinutesLeft,
-  onEndTempSession,
+  linkedDevice,
   children,
 }: AppShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -205,17 +204,14 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {tempSessionMinutesLeft != null && onEndTempSession && (
-              <button
-                type="button"
-                onClick={onEndTempSession}
-                title="Cerrar esta sesión temporal y limpiar la PC"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-1.5 text-xs font-medium text-[#92400E] hover:bg-[#FEF3C7] whitespace-nowrap shrink-0"
+            {linkedDevice && (
+              <span
+                title="Esta computadora está vinculada a tu cuenta"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-2.5 py-1.5 text-xs font-medium text-[#1E40AF] whitespace-nowrap shrink-0"
               >
-                <span className="font-mono tabular-nums">{tempSessionMinutesLeft} min</span>
-                <span className="hidden sm:inline">· Salir y limpiar</span>
-                <LogOut className="h-3.5 w-3.5" />
-              </button>
+                <MonitorSmartphone className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Dispositivo vinculado</span>
+              </span>
             )}
             <button
               type="button"

@@ -27,16 +27,15 @@ import {
   updateUserProfile,
 } from '../../lib/firestoreService';
 import {
-  deleteTempSession,
-  formatCodeWithSpace,
+  deleteLinkedDevice,
   getPreferredPublicUrl,
-  listTempSessions,
-  parseApprovalParamsFromString,
-  ParsedApprovalParams,
-  revokeTempSession,
+  LinkedDeviceRecord,
+  listLinkedDevices,
+  parseLinkParamsFromString,
+  ParsedLinkParams,
+  revokeLinkedDevice,
   setPreferredPublicUrl,
-  TempSessionRecord,
-} from '../../lib/tempSession';
+} from '../../lib/linkedDevices';
 import { downloadCSV, downloadJSON, todayISO } from '../../lib/utils';
 import { CURRENCIES, CurrencyCode, WorkspaceData } from '../../types';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -48,7 +47,9 @@ interface SettingsViewProps {
   onRefreshWorkspace: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
-  onOpenManualApproval?: (params: ParsedApprovalParams) => void;
+  isLinkedDevice?: boolean;
+  onUnlinkThisDevice?: () => void;
+  onOpenManualLink?: (params: ParsedLinkParams) => void;
 }
 
 export function SettingsView({
@@ -58,7 +59,9 @@ export function SettingsView({
   onRefreshWorkspace,
   onSignOut,
   onNotify,
-  onOpenManualApproval,
+  isLinkedDevice = false,
+  onUnlinkThisDevice,
+  onOpenManualLink,
 }: SettingsViewProps) {
   const [lawyerName, setLawyerName] = useState(workspace.profile?.lawyerName || '');
   const [title, setTitle] = useState(workspace.profile?.title || 'Abog.');
@@ -83,10 +86,10 @@ export function SettingsView({
   );
   const [workingBio, setWorkingBio] = useState(false);
 
-  // Temporary mobile keys & Cloudflare Pages URL
-  const [tempSessions, setTempSessions] = useState<TempSessionRecord[]>([]);
-  const [loadingSessions, setLoadingSessions] = useState(false);
-  const [manualKeyLink, setManualKeyLink] = useState('');
+  // Linked devices (PCs authorized from this phone) & public web URL
+  const [linkedDevices, setLinkedDevices] = useState<LinkedDeviceRecord[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [manualLink, setManualLink] = useState('');
   const [publicUrlInput, setPublicUrlInput] = useState(() => getPreferredPublicUrl());
 
   // Editable login screen image preview
@@ -130,17 +133,18 @@ export function SettingsView({
     [loginImgPrefs, loginImgLocalUrl, loginImgError],
   );
 
-  const loadSessions = useCallback(async () => {
-    setLoadingSessions(true);
+  const loadLinkedDevices = useCallback(async () => {
+    if (isLinkedDevice) return;
+    setLoadingDevices(true);
     try {
-      const items = await listTempSessions(uid);
-      setTempSessions(items);
+      const items = await listLinkedDevices(uid);
+      setLinkedDevices(items);
     } catch {
       // Ignore silently on settings mount
     } finally {
-      setLoadingSessions(false);
+      setLoadingDevices(false);
     }
-  }, [uid]);
+  }, [uid, isLinkedDevice]);
 
   useEffect(() => {
     let active = true;
@@ -149,11 +153,11 @@ export function SettingsView({
     });
     setBioEnrolled(hasBiometricCredential(uid));
     setPreferredMethod(getPreferredUnlockMethod(uid));
-    void loadSessions();
+    void loadLinkedDevices();
     return () => {
       active = false;
     };
-  }, [uid, loadSessions]);
+  }, [uid, loadLinkedDevices]);
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -335,27 +339,27 @@ export function SettingsView({
     );
   };
 
-  const handleRevokeSession = async (sessionId: string) => {
-    await revokeTempSession(uid, sessionId);
-    await loadSessions();
-    onNotify('Sesión temporal revocada y desconectada.');
+  const handleRevokeDevice = async (deviceId: string) => {
+    await revokeLinkedDevice(uid, deviceId);
+    await loadLinkedDevices();
+    onNotify('Computadora desvinculada. Perderá el acceso a tu agenda.');
   };
 
-  const handleDeleteSession = async (sessionId: string) => {
-    await deleteTempSession(uid, sessionId);
-    await loadSessions();
-    onNotify('Registro de llave eliminado.');
+  const handleDeleteDevice = async (deviceId: string) => {
+    await deleteLinkedDevice(uid, deviceId);
+    await loadLinkedDevices();
+    onNotify('Registro de dispositivo eliminado.');
   };
 
-  const handleSubmitManualKey = (e: FormEvent) => {
+  const handleSubmitManualLink = (e: FormEvent) => {
     e.preventDefault();
-    const parsed = parseApprovalParamsFromString(manualKeyLink);
+    const parsed = parseLinkParamsFromString(manualLink);
     if (!parsed) {
-      onNotify('Pega un enlace de llave válido copiado desde la pantalla de la PC.', 'error');
+      onNotify('Pega un enlace de vinculación válido copiado desde la PC (?vincular=1...).', 'error');
       return;
     }
-    setManualKeyLink('');
-    onOpenManualApproval?.(parsed);
+    setManualLink('');
+    onOpenManualLink?.(parsed);
   };
 
   const handleSavePublicUrl = (e: FormEvent) => {
@@ -731,132 +735,135 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Temporary mobile keys & pages.dev deployment */}
+      {/* Linked devices (PC <-> phone) & pages.dev deployment */}
       <section className="rounded-xl border border-[#E2E7EE] bg-white p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-3">
             <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-[#8D6E2E]" />
             <div>
               <h2 className="font-editorial text-2xl font-semibold text-[#10233F]">
-                Llaves temporales y acceso web
+                Dispositivos vinculados
               </h2>
               <p className="mt-0.5 text-xs leading-relaxed text-[#5A6779]">
-                Controla qué computadoras temporales tienen permiso activo para ver tu agenda y
-                revoca cualquier acceso al instante.
+                {isLinkedDevice
+                  ? 'Esta computadora está vinculada a tu cuenta y sincronizada con tu agenda.'
+                  : 'Vincula tu computadora o tablet con un código QR. La PC mostrará tu agenda completa, como en WhatsApp Web, y podrás desconectarla cuando quieras.'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadSessions()}
-            disabled={loadingSessions}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8DFE8] bg-white px-3 py-1.5 text-xs font-medium text-[#10233F] hover:bg-[#F3F5F9] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingSessions ? 'animate-spin' : ''}`} />
-            Actualizar
-          </button>
-        </div>
-
-        {/* Manual key approval */}
-        {onOpenManualApproval && (
-          <form onSubmit={handleSubmitManualKey} className="mt-4 flex flex-col gap-2 sm:flex-row">
-            <input
-              type="text"
-              value={manualKeyLink}
-              onChange={(e) => setManualKeyLink(e.target.value)}
-              placeholder="Si no usas cámara, pega aquí el enlace de llave copiado de la PC"
-              className="flex-1 rounded-lg border border-[#D8DFE8] px-3 py-2 text-xs focus:border-[#10233F] focus:outline-none"
-            />
+          {!isLinkedDevice && (
             <button
-              type="submit"
-              className="rounded-lg bg-[#10233F] px-4 py-2 text-xs font-medium text-white hover:bg-[#1A3358] whitespace-nowrap"
+              type="button"
+              onClick={() => void loadLinkedDevices()}
+              disabled={loadingDevices}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8DFE8] bg-white px-3 py-1.5 text-xs font-medium text-[#10233F] hover:bg-[#F3F5F9] disabled:opacity-50"
             >
-              Revisar llave
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingDevices ? 'animate-spin' : ''}`} />
+              Actualizar
             </button>
-          </form>
-        )}
-
-        {/* Active / recent temp sessions */}
-        <div className="mt-4 space-y-2">
-          {tempSessions.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-[#D8DFE8] bg-[#F8F9FB] px-4 py-3 text-xs text-[#7B8797]">
-              No hay sesiones temporales registradas en este momento.
-            </p>
-          ) : (
-            tempSessions.slice(0, 8).map((sess) => {
-              const expMs = sess.sessionExpiresAt?.toMillis?.() ?? 0;
-              const isExpired = sess.status === 'approved' && expMs > 0 && expMs <= Date.now();
-              const reqExpMs = sess.expiresAt?.toMillis?.() ?? 0;
-              const isPendingExpired = sess.status === 'pending' && reqExpMs > 0 && reqExpMs <= Date.now();
-              const statusLabel =
-                sess.status === 'approved'
-                  ? isExpired
-                    ? 'Vencida'
-                    : 'Activa'
-                  : sess.status === 'pending'
-                    ? isPendingExpired
-                      ? 'QR vencido'
-                      : 'Esperando llave'
-                    : sess.status === 'rejected'
-                      ? 'Rechazada'
-                      : 'Revocada';
-              const statusStyle =
-                sess.status === 'approved' && !isExpired
-                  ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
-                  : sess.status === 'pending' && !isPendingExpired
-                    ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
-                    : 'border-[#E2E7EE] bg-[#F3F5F9] text-[#5A6779]';
-
-              return (
-                <div
-                  key={sess.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E7EE] px-3.5 py-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-[#10233F]">
-                        {formatCodeWithSpace(sess.code)}
-                      </span>
-                      <span className="truncate text-xs text-[#2E3B4E]">
-                        {sess.deviceHint || 'PC temporal'}
-                      </span>
-                      <span
-                        className={`rounded border px-2 py-0.5 text-[10px] font-medium ${statusStyle}`}
-                      >
-                        {statusLabel}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-[#7B8797]">
-                      Duración: {sess.durationMinutes} min
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    {(sess.status === 'approved' && !isExpired) ||
-                    (sess.status === 'pending' && !isPendingExpired) ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleRevokeSession(sess.id)}
-                        className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2]"
-                      >
-                        Revocar ahora
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteSession(sess.id)}
-                        aria-label="Eliminar registro"
-                        className="rounded-lg border border-[#E2E7EE] p-1.5 text-[#7B8797] hover:bg-[#F3F5F9] hover:text-[#B91C1C]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })
           )}
         </div>
+
+        {isLinkedDevice ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-3">
+            <p className="text-xs text-[#1E40AF]">
+              Esta sesión es un <strong>dispositivo vinculado</strong>: no usa tu cuenta de Google.
+              Si la desvinculas desde aquí, esta PC perderá el acceso a tu agenda.
+            </p>
+            <button
+              type="button"
+              onClick={onUnlinkThisDevice}
+              className="rounded-lg border border-[#FECACA] bg-white px-3 py-1.5 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2]"
+            >
+              Desvincular esta PC
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Manual link approval (alternative to scanning the QR) */}
+            {onOpenManualLink && (
+              <form onSubmit={handleSubmitManualLink} className="mt-4 flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={manualLink}
+                  onChange={(e) => setManualLink(e.target.value)}
+                  placeholder="Si no usas cámara, pega aquí el enlace de vinculación copiado de la PC"
+                  className="flex-1 rounded-lg border border-[#D8DFE8] px-3 py-2 text-xs focus:border-[#10233F] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#10233F] px-4 py-2 text-xs font-medium text-white hover:bg-[#1A3358] whitespace-nowrap"
+                >
+                  Revisar vinculación
+                </button>
+              </form>
+            )}
+
+            {/* Linked devices list */}
+            <div className="mt-4 space-y-2">
+              {linkedDevices.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-[#D8DFE8] bg-[#F8F9FB] px-4 py-3 text-xs text-[#7B8797]">
+                  No hay computadoras vinculadas. En la PC, pulsa «Vincular con mi celular» y
+                  escanea el código QR con la cámara de este dispositivo.
+                </p>
+              ) : (
+                linkedDevices.slice(0, 12).map((dev) => {
+                  const isActive = dev.status === 'active';
+                  const seenMs = dev.lastSeenAt?.toMillis?.() ?? dev.createdAt?.toMillis?.() ?? 0;
+                  return (
+                    <div
+                      key={dev.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E7EE] px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-xs font-medium text-[#10233F]">
+                            {dev.deviceLabel || 'Computadora'}
+                          </span>
+                          <span
+                            className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                              isActive
+                                ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                                : 'border-[#E2E7EE] bg-[#F3F5F9] text-[#5A6779]'
+                            }`}
+                          >
+                            {isActive ? 'Activa' : 'Desconectada'}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#7B8797]">
+                          {seenMs > 0
+                            ? `Vinculada el ${new Date(seenMs).toLocaleDateString('es')} · última señal ${new Date(seenMs).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' })}`
+                            : 'Dispositivo vinculado'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {isActive ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRevokeDevice(dev.id)}
+                            className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2]"
+                          >
+                            Desconectar
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDevice(dev.id)}
+                            aria-label="Eliminar registro"
+                            className="rounded-lg border border-[#E2E7EE] p-1.5 text-[#7B8797] hover:bg-[#F3F5F9] hover:text-[#B91C1C]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
 
         {/* Cloudflare Pages URL config */}
         <div className="mt-5 border-t border-[#E2E7EE] pt-5">

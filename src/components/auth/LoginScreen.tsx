@@ -10,16 +10,18 @@ import {
 import { LoginImageEditorModal } from './LoginImageEditorModal';
 
 interface LoginScreenProps {
-  onSignIn: (tempMode: boolean) => Promise<void>;
+  onSignIn: () => Promise<void>;
+  onStartLinkDevice?: () => Promise<void>;
   onOpenMeetingPass?: () => void;
   error?: string | null;
   pendingMobileKey?: boolean;
 }
 
-type LoginMode = 'personal' | 'temp' | 'pass';
+type LoginMode = 'personal' | 'link' | 'pass';
 
 export function LoginScreen({
   onSignIn,
+  onStartLinkDevice,
   onOpenMeetingPass,
   error,
   pendingMobileKey,
@@ -79,9 +81,18 @@ export function LoginScreen({
       onOpenMeetingPass?.();
       return;
     }
+    if (!pendingMobileKey && mode === 'link') {
+      setLoading(true);
+      try {
+        await onStartLinkDevice?.();
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     setLoading(true);
     try {
-      await onSignIn(pendingMobileKey ? false : mode === 'temp');
+      await onSignIn();
     } finally {
       setLoading(false);
     }
@@ -148,13 +159,13 @@ export function LoginScreen({
           </p>
           <h1 className="font-editorial mt-2 text-4xl font-semibold tracking-tight text-[#10233F] text-balance sm:text-[42px]">
             {pendingMobileKey
-              ? 'Autoriza el acceso temporal desde tu cuenta'
+              ? 'Autoriza la vinculación desde tu cuenta'
               : 'Tu agenda jurídica, siempre ordenada y segura'}
           </h1>
           <p className="mt-4 text-[15px] leading-relaxed text-[#5A6779]">
             {pendingMobileKey
-              ? 'Escaneaste una llave temporal. Inicia sesión con tu cuenta verificada para revisar el código y aprobar o rechazar la computadora.'
-              : 'Ingresa con tu cuenta personal o abre un pase de reunión cifrado en solo lectura sin escribir tu correo en PCs externas.'}
+              ? 'Escaneaste una solicitud de vinculación. Inicia sesión con tu cuenta verificada para revisar el código y autorizar o rechazar la computadora.'
+              : 'Ingresa con tu cuenta personal, vincula una PC con tu celular o abre un pase de reunión cifrado en solo lectura sin escribir tu correo en PCs externas.'}
           </p>
 
           {!pendingMobileKey && (
@@ -181,16 +192,16 @@ export function LoginScreen({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={mode === 'temp'}
-                  onClick={() => setMode('temp')}
+                  aria-selected={mode === 'link'}
+                  onClick={() => setMode('link')}
                   className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-2 text-[11px] font-medium transition-colors sm:text-xs ${
-                    mode === 'temp'
+                    mode === 'link'
                       ? 'bg-[#10233F] text-white'
                       : 'text-[#5A6779] hover:text-[#10233F]'
                   }`}
                 >
                   <Smartphone className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">Llave QR</span>
+                  <span className="truncate">Vincular</span>
                 </button>
                 <button
                   type="button"
@@ -207,11 +218,11 @@ export function LoginScreen({
                   <span className="truncate">Reunión</span>
                 </button>
               </div>
-              {mode === 'temp' && (
+              {mode === 'link' && (
                 <p className="rounded-lg border border-[#E4D5B5] bg-[#FBF8F1] px-3.5 py-2.5 text-xs leading-relaxed text-[#6B5320]">
-                  <strong>Acceso temporal editable:</strong> no guarda tu sesión al cerrar la
-                  pestaña y <strong>exige leer la llave QR con tu celular</strong> antes de mostrar
-                  expedientes.
+                  <strong>Vinculación permanente:</strong> tu celular autoriza esta PC con un
+                  código QR único. La agenda queda sincronizada como en WhatsApp Web, sin usar tu
+                  cuenta de Google en esta computadora.
                 </p>
               )}
               {mode === 'pass' && (
@@ -235,11 +246,11 @@ export function LoginScreen({
                 {loading
                   ? 'Abriendo acceso...'
                   : pendingMobileKey
-                    ? 'Continuar para aprobar llave'
+                    ? 'Continuar para autorizar vinculación'
                     : mode === 'pass'
                       ? 'Abrir pase de reunión (sin correo)'
-                      : mode === 'temp'
-                        ? 'Ingresar con llave del celular'
+                      : mode === 'link'
+                        ? 'Vincular con mi celular'
                         : 'Ingresar a mi despacho'}
               </span>
               <ArrowRight className="h-4 w-4 text-[#E4D5B5]" />

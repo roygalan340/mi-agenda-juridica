@@ -794,14 +794,21 @@ export async function seedSampleLegalData(uid: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 
-  batch.update(doc(db, 'users', uid), {
-    seededDemo: true,
-    updatedAt: serverTimestamp(),
-  });
-
   try {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/seed`);
+  }
+
+  // The seededDemo flag lives on the profile doc, which only the verified
+  // owner may write. On linked PCs this update is denied by design; the
+  // flag is cosmetic, so keep it best-effort.
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      seededDemo: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore: linked devices cannot edit the owner profile.
   }
 }

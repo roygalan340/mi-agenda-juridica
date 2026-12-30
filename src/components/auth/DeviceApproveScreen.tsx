@@ -1,35 +1,28 @@
-import { CheckCircle2, Fingerprint, Lock, ShieldAlert, Smartphone, XCircle } from 'lucide-react';
+import { CheckCircle2, Fingerprint, Lock, MonitorSmartphone, ShieldAlert, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { hasBiometricCredential, verifyBiometricUnlock } from '../../lib/biometrics';
 import { verifyPersonalPassword } from '../../lib/crypto';
 import {
-  approveTempSession,
-  computeChallengeHash,
-  constantTimeEqual,
+  approvePairingRequest,
   formatCodeWithSpace,
-  getTempSessionById,
-  ParsedApprovalParams,
-  rejectTempSession,
-  TempSessionRecord,
-} from '../../lib/tempSession';
+  getPairingRequest,
+  ParsedLinkParams,
+  PairingRequestRecord,
+  rejectPairingRequest,
+} from '../../lib/linkedDevices';
 import { UserProfile } from '../../types';
 
-interface MobileKeyApproveScreenProps {
+interface DeviceApproveScreenProps {
   uid: string;
   profile: UserProfile | null;
-  params: ParsedApprovalParams;
+  params: ParsedLinkParams;
   onDone: () => void;
 }
 
-export function MobileKeyApproveScreen({
-  uid,
-  profile,
-  params,
-  onDone,
-}: MobileKeyApproveScreenProps) {
-  const [record, setRecord] = useState<TempSessionRecord | null>(null);
+export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceApproveScreenProps) {
+  const [record, setRecord] = useState<PairingRequestRecord | null>(null);
   const [loading, setLoading] = useState(true);
-  const [validKey, setValidKey] = useState(false);
+  const [validRequest, setValidRequest] = useState(false);
   const [error, setError] = useState('');
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<'approved' | 'rejected' | null>(null);
@@ -44,7 +37,7 @@ export function MobileKeyApproveScreen({
       setLoading(true);
       setError('');
       try {
-        const fetched = await getTempSessionById(uid, params.sessionId);
+        const fetched = await getPairingRequest(params.requestId);
         if (!active) return;
         if (!fetched) {
           setError('No se encontró la solicitud o ya fue eliminada.');
@@ -52,7 +45,7 @@ export function MobileKeyApproveScreen({
         }
         setRecord(fetched);
         if (fetched.status !== 'pending') {
-          setError('Esta llave ya fue utilizada, rechazada o revocada.');
+          setError('Esta solicitud ya fue utilizada, rechazada o cancelada.');
           return;
         }
         const expMs = fetched.expiresAt?.toMillis?.() ?? 0;
@@ -60,12 +53,11 @@ export function MobileKeyApproveScreen({
           setError('El código QR ya venció. Genera uno nuevo en la PC.');
           return;
         }
-        const expectedHash = await computeChallengeHash(params.sessionId, params.rawKey);
-        if (!constantTimeEqual(expectedHash, fetched.challengeHash)) {
-          setError('La llave escaneada no coincide con la solicitud original.');
+        if (params.code && fetched.code !== params.code) {
+          setError('El código escaneado no coincide con el de la PC.');
           return;
         }
-        setValidKey(true);
+        setValidRequest(true);
       } catch {
         if (active) setError('No se pudo verificar la solicitud en la nube.');
       } finally {
@@ -76,13 +68,13 @@ export function MobileKeyApproveScreen({
     return () => {
       active = false;
     };
-  }, [uid, params.sessionId, params.rawKey]);
+  }, [params.requestId, params.code]);
 
   const handleApprove = async (useBiometric: boolean) => {
     setWorking(true);
     setError('');
     try {
-      // Confirm owner identity on this phone before approving the remote PC
+      // Confirm owner identity on this phone before linking the remote PC
       if (useBiometric && bioEnrolled) {
         const bioRes = await verifyBiometricUnlock(uid);
         if (!bioRes.ok) {
@@ -102,9 +94,9 @@ export function MobileKeyApproveScreen({
         }
       }
 
-      const res = await approveTempSession(uid, params.sessionId, params.rawKey);
+      const res = await approvePairingRequest(params.requestId, params.code || '');
       if (!res.ok) {
-        setError(res.error || 'No se pudo autorizar el acceso.');
+        setError(res.error || 'No se pudo autorizar la computadora.');
         return;
       }
       setPassword('');
@@ -118,7 +110,7 @@ export function MobileKeyApproveScreen({
     setWorking(true);
     setError('');
     try {
-      await rejectTempSession(uid, params.sessionId);
+      await rejectPairingRequest(params.requestId);
       setResult('rejected');
     } catch {
       setError('No se pudo rechazar la solicitud.');
@@ -136,28 +128,28 @@ export function MobileKeyApproveScreen({
           ) : result === 'rejected' ? (
             <XCircle className="h-5 w-5 text-[#B91C1C]" />
           ) : (
-            <Smartphone className="h-5 w-5" />
+            <MonitorSmartphone className="h-5 w-5" />
           )}
         </div>
 
         {loading ? (
           <div className="mt-5">
             <h1 className="font-editorial text-2xl font-semibold text-[#10233F]">
-              Verificando llave...
+              Verificando solicitud...
             </h1>
             <p className="mt-2 text-sm text-[#5A6779]">
-              Comprobando la autenticidad de la solicitud de la PC.
+              Comprobando la autenticidad de la vinculación desde la computadora.
             </p>
           </div>
         ) : result === 'approved' ? (
           <div className="mt-5 space-y-4">
             <h1 className="font-editorial text-2xl font-semibold text-[#10233F]">
-              PC autorizada correctamente
+              Computadora vinculada
             </h1>
             <p className="text-sm leading-relaxed text-[#5A6779]">
-              La computadora ya puede acceder temporalmente por{' '}
-              <strong>{record?.durationMinutes || 30} minutos</strong>. Puedes cerrar esa sesión en
-              cualquier momento desde <strong>Configuración</strong>.
+              La PC ya puede abrir tu agenda completa y queda registrada en{' '}
+              <strong>Configuración → Dispositivos vinculados</strong>, donde podrás desconectarla
+              cuando quieras.
             </p>
             <button
               type="button"
@@ -173,7 +165,7 @@ export function MobileKeyApproveScreen({
               Solicitud rechazada
             </h1>
             <p className="text-sm leading-relaxed text-[#5A6779]">
-              La computadora quedó bloqueada y no recibió ningún dato de tu agenda.
+              La computadora quedó bloqueada y no recibirá acceso a tu agenda.
             </p>
             <button
               type="button"
@@ -183,10 +175,10 @@ export function MobileKeyApproveScreen({
               Volver a mi agenda
             </button>
           </div>
-        ) : !validKey ? (
+        ) : !validRequest ? (
           <div className="mt-5 space-y-4">
             <h1 className="font-editorial text-2xl font-semibold text-[#10233F]">
-              Llave no válida
+              Solicitud no válida
             </h1>
             <div className="flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs text-[#991B1B]">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
@@ -203,11 +195,11 @@ export function MobileKeyApproveScreen({
         ) : (
           <div className="mt-5 space-y-4">
             <h1 className="font-editorial text-2xl font-semibold text-[#10233F]">
-              Autorizar acceso temporal
+              Autorizar esta computadora
             </h1>
             <p className="text-sm leading-relaxed text-[#5A6779]">
-              Confirma que estás frente a esta computadora y que el código coincide antes de dar
-              acceso por <strong>{record?.durationMinutes} minutos</strong>.
+              Esta PC quedará vinculada a tu cuenta de forma permanente y sincronizada. Confirma
+              que el código coincide con el que ves en la pantalla de la computadora.
             </p>
 
             <div className="rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/60 p-4 text-center">
@@ -216,7 +208,7 @@ export function MobileKeyApproveScreen({
                 {formatCodeWithSpace(record?.code || params.code)}
               </p>
               <p className="mt-1.5 text-xs font-medium text-[#2E3B4E]">
-                {record?.deviceHint || 'Computadora externa'}
+                {record?.deviceHint || 'Computadora'}
               </p>
             </div>
 
@@ -256,7 +248,7 @@ export function MobileKeyApproveScreen({
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-60"
                 >
                   <Lock className="h-4 w-4 text-[#E4D5B5]" />
-                  {working ? 'Autorizando...' : 'Autorizar acceso temporal'}
+                  {working ? 'Autorizando...' : 'Autorizar esta computadora'}
                 </button>
               )}
 
@@ -266,7 +258,7 @@ export function MobileKeyApproveScreen({
                 onClick={() => void handleReject()}
                 className="w-full rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-50"
               >
-                No fui yo · Rechazar solicitud
+                No fui yo · Rechazar vinculación
               </button>
             </div>
           </div>

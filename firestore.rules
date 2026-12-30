@@ -347,10 +347,84 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------
+    // Linked-device helpers (PC <-> phone persistent pairing)
+    // A linked PC authenticates with Anonymous Auth; its uid must match a
+    // linkedDevices doc (keyed by that same uid) with status 'active'.
+    // ------------------------------------------------------------------
+    function isAnonymousSession() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    function isLinkedDevice(userId) {
+      return isAnonymousSession()
+        && get(/databases/$(database)/documents/users/$(userId)/linkedDevices/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // Verified data owner: Google-verified owner OR an active linked device.
+    function isDataOwner(userId) {
+      return isVerifiedOwner(userId) || isLinkedDevice(userId);
+    }
+
+    // ------------------------------------------------------------------
+    // Pairing requests: short-lived, single-use QR linking requests.
+    // Created only by anonymous PC sessions; approved only by verified owners.
+    // ------------------------------------------------------------------
+    match /pairingRequests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn()
+        && (isVerified() || request.auth.uid == resource.data.requestUid);
+      allow list: if false;
+      allow create: if isValidId(requestId)
+        && isAnonymousSession()
+        && request.resource.data.keys().hasAll([
+          'requestUid', 'deviceHint', 'code', 'status', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'requestUid', 'deviceHint', 'code', 'status', 'expiresAt', 'approvedBy', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.requestUid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.code is string
+        && request.resource.data.code.size() == 6
+        && request.resource.data.code.matches('^[0-9]{6}$')
+        && isOptString(request.resource.data, 'deviceHint', 120)
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(requestId) && isSignedIn() && (
+        // Verified owner approves or rejects a pending, unexpired request
+        (isVerified()
+          && resource.data.status == 'pending'
+          && resource.data.expiresAt is timestamp
+          && resource.data.expiresAt > request.time
+          && request.resource.data.status in ['approved', 'rejected']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'approvedBy', 'updatedAt'
+          ])
+          && request.resource.data.updatedAt == request.time
+          && (request.resource.data.status == 'rejected'
+              || request.resource.data.approvedBy == request.auth.uid))
+        ||
+        // Requesting anonymous PC cancels or consumes its own request
+        (isAnonymousSession()
+          && request.auth.uid == resource.data.requestUid
+          && resource.data.status in ['pending', 'approved']
+          && request.resource.data.status in ['cancelled', 'consumed']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'updatedAt'
+          ])
+          && request.resource.data.updatedAt == request.time)
+      );
+      allow delete: if isValidId(requestId) && isAnonymousSession()
+        && request.auth.uid == resource.data.requestUid
+        && resource.data.status == 'pending';
+    }
+
+    // ------------------------------------------------------------------
     // User-scoped collections (strict personal owner isolation)
     // ------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow get: if isValidId(userId) && (isVerifiedOwner(userId) || isLinkedDevice(userId));
       allow list: if false;
       allow create: if isValidId(userId)
         && isVerifiedOwner(userId)
@@ -371,15 +445,15 @@ service cloud.firestore {
       allow delete: if false;
 
       match /clients/{clientId} {
-        allow get: if isValidId(userId) && isValidId(clientId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(clientId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(clientId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidClient(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(clientId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidClient(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -388,19 +462,19 @@ service cloud.firestore {
             'fullName', 'idNumber', 'phone', 'whatsapp',
             'email', 'address', 'occupation', 'notes', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(clientId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(clientId) && isDataOwner(userId);
       }
 
       match /cases/{caseId} {
-        allow get: if isValidId(userId) && isValidId(caseId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(caseId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(caseId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidCase(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(caseId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidCase(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -414,19 +488,19 @@ service cloud.firestore {
             'lastAction', 'lastActionDate', 'nextAction', 'currentSituation',
             'observations', 'nextSteps', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(caseId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(caseId) && isDataOwner(userId);
       }
 
       match /hearings/{hearingId} {
-        allow get: if isValidId(userId) && isValidId(hearingId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(hearingId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(hearingId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidHearing(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(hearingId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidHearing(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -436,19 +510,19 @@ service cloud.firestore {
             'caseId', 'clientId', 'description', 'importance', 'reminder',
             'status', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(hearingId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(hearingId) && isDataOwner(userId);
       }
 
       match /deadlines/{deadlineId} {
-        allow get: if isValidId(userId) && isValidId(deadlineId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(deadlineId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(deadlineId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidDeadline(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(deadlineId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidDeadline(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -457,19 +531,19 @@ service cloud.firestore {
             'deadlineType', 'caseId', 'notificationDate', 'startDate',
             'daysCount', 'dayRule', 'dueDate', 'status', 'observations', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(deadlineId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(deadlineId) && isDataOwner(userId);
       }
 
       match /proceedings/{proceedingId} {
-        allow get: if isValidId(userId) && isValidId(proceedingId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(proceedingId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(proceedingId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidProceeding(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(proceedingId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidProceeding(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -478,19 +552,19 @@ service cloud.firestore {
             'caseId', 'date', 'actionType', 'description',
             'result', 'observations', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(proceedingId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(proceedingId) && isDataOwner(userId);
       }
 
       match /documents/{documentId} {
-        allow get: if isValidId(userId) && isValidId(documentId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(documentId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(documentId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidDocument(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(documentId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidDocument(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -500,19 +574,19 @@ service cloud.firestore {
             'fileName', 'fileType', 'fileSize', 'hasLocalBlob',
             'externalUrl', 'observations', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(documentId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(documentId) && isDataOwner(userId);
       }
 
       match /notes/{noteId} {
-        allow get: if isValidId(userId) && isValidId(noteId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(noteId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(noteId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidNote(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(noteId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidNote(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -521,19 +595,19 @@ service cloud.firestore {
             'title', 'content', 'kind', 'priority', 'dueDate',
             'completed', 'pinned', 'caseId', 'clientId', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(noteId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(noteId) && isDataOwner(userId);
       }
 
       match /fees/{feeId} {
-        allow get: if isValidId(userId) && isValidId(feeId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(feeId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(feeId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidFee(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(feeId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidFee(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
@@ -542,14 +616,14 @@ service cloud.firestore {
             'concept', 'clientId', 'caseId', 'currency',
             'agreedAmount', 'payments', 'observations', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(feeId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(feeId) && isDataOwner(userId);
       }
 
       match /tempSessions/{sessionId} {
-        allow get: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(sessionId) && isDataOwner(userId);
+        allow list: if isDataOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(sessionId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidTempSession(incoming(), userId)
           && incoming().status == 'pending'
           && (!('approvalProof' in incoming()) || incoming().approvalProof == '')
@@ -557,7 +631,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(sessionId)
-          && isVerifiedOwner(userId)
+          && isDataOwner(userId)
           && isValidTempSession(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().challengeHash == existing().challengeHash
@@ -579,7 +653,82 @@ service cloud.firestore {
               && existing().expiresAt > request.time
             )
           );
-        allow delete: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isDataOwner(userId);
+      }
+
+      // ----------------------------------------------------------------
+      // Linked devices: persistent PC sessions authorized by the owner.
+      // Doc id == anonymous uid of the PC. Created only through a pairing
+      // request that the owner approved; revocable by the owner at any time.
+      // ----------------------------------------------------------------
+      match /linkedDevices/{deviceId} {
+        function pairingApprovedFor(pairingId, ownerId) {
+          return pairingId is string
+            && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.status in ['approved', 'consumed']
+            && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.requestUid == request.auth.uid
+            && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.approvedBy == ownerId;
+        }
+
+        function isValidLinkedDeviceCreate(data, ownerId) {
+          return data.keys().hasAll([
+              'ownerId', 'deviceLabel', 'pairingId', 'status', 'createdAt', 'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'ownerId', 'deviceLabel', 'pairingId', 'status', 'createdAt', 'lastSeenAt', 'updatedAt'
+            ])
+            && data.ownerId is string && data.ownerId == ownerId
+            && data.deviceLabel is string && data.deviceLabel.size() <= 120
+            && data.pairingId is string && data.pairingId.size() >= 6 && data.pairingId.size() <= 128
+            && data.status == 'active'
+            && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+            && data.createdAt is timestamp
+            && data.updatedAt is timestamp;
+        }
+
+        allow get: if isValidId(userId) && isValidId(deviceId)
+          && (isVerifiedOwner(userId)
+              || (isAnonymousSession() && request.auth.uid == deviceId));
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(deviceId)
+          && isAnonymousSession()
+          && request.auth.uid == deviceId
+          && isValidLinkedDeviceCreate(incoming(), userId)
+          && pairingApprovedFor(incoming().pairingId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(deviceId) && (
+          // Owner edits label or revokes/reactivates manually
+          (isVerifiedOwner(userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'deviceLabel', 'status', 'updatedAt'
+            ])
+            && incoming().status in ['active', 'revoked']
+            && (!('deviceLabel' in incoming())
+                || (incoming().deviceLabel is string && incoming().deviceLabel.size() <= 120)))
+          ||
+          // Anonymous PC heartbeat: lastSeenAt only, while still active
+          (isAnonymousSession() && request.auth.uid == deviceId
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastSeenAt'])
+            && incoming().lastSeenAt is timestamp)
+          ||
+          // Anonymous PC (re)activation through a fresh approved pairing
+          (isAnonymousSession() && request.auth.uid == deviceId
+            && incoming().status == 'active'
+            && incoming().pairingId is string
+            && incoming().pairingId != existing().pairingId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'deviceLabel', 'pairingId', 'status', 'lastSeenAt', 'updatedAt'
+            ])
+            && pairingApprovedFor(incoming().pairingId, userId))
+        );
+        allow delete: if isValidId(userId) && isValidId(deviceId) && isVerifiedOwner(userId);
       }
     }
   }

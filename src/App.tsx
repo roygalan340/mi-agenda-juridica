@@ -1,19 +1,19 @@
 import {
   browserLocalPersistence,
-  browserSessionPersistence,
   onAuthStateChanged,
   setPersistence,
+  signInAnonymously,
   signInWithPopup,
   signOut,
   User,
 } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { DeskLockScreen } from './components/auth/DeskLockScreen';
+import { DeviceApproveScreen } from './components/auth/DeviceApproveScreen';
+import { LinkDeviceWaitScreen } from './components/auth/LinkDeviceWaitScreen';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { MeetingPassUnlockScreen } from './components/auth/MeetingPassUnlockScreen';
 import { MeetingPassViewer } from './components/auth/MeetingPassViewer';
-import { MobileKeyApproveScreen } from './components/auth/MobileKeyApproveScreen';
-import { TempKeyWaitScreen } from './components/auth/TempKeyWaitScreen';
 import { AppShell } from './components/layout/AppShell';
 import { GlobalSearchModal } from './components/search/GlobalSearchModal';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
@@ -46,16 +46,16 @@ import {
   MeetingPassPayload,
 } from './lib/meetingPass';
 import {
-  clearApprovalParamsFromUrl,
-  getActiveTempSessionMeta,
-  isTempModeFlagged,
-  parseApprovalParamsFromUrl,
-  ParsedApprovalParams,
-  revokeTempSession,
-  saveActiveTempSessionMeta,
-  setTempModeFlagged,
-  subscribeTempSession,
-} from './lib/tempSession';
+  clearLinkParamsFromUrl,
+  clearLinkedDeviceMeta,
+  getLinkedDevice,
+  getLinkedDeviceMeta,
+  LinkedDeviceMeta,
+  parseLinkParamsFromUrl,
+  ParsedLinkParams,
+  subscribeLinkedDevice,
+  touchLinkedDevice,
+} from './lib/linkedDevices';
 import { getDeadlineVisual } from './lib/utils';
 import {
   ClientRecord,
@@ -96,18 +96,16 @@ function AgendaApp() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
-  // Temporary PC / Mobile QR key approval state
-  const [pendingApproval, setPendingApproval] = useState<ParsedApprovalParams | null>(() => {
-    const parsed = parseApprovalParamsFromUrl();
-    if (parsed) clearApprovalParamsFromUrl();
+  // PC <-> phone persistent device linking state
+  const [pendingLinkApproval, setPendingLinkApproval] = useState<ParsedLinkParams | null>(() => {
+    const parsed = parseLinkParamsFromUrl();
+    if (parsed) clearLinkParamsFromUrl();
     return parsed;
   });
-  const [awaitingTempKey, setAwaitingTempKey] = useState(false);
-  const [activeTempSession, setActiveTempSession] = useState<{
-    sessionId: string;
-    expiresAtMs: number;
-  } | null>(() => getActiveTempSessionMeta());
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [awaitingLinkDevice, setAwaitingLinkDevice] = useState(false);
+  const [linkSession, setLinkSession] = useState<LinkedDeviceMeta | null>(() =>
+    getLinkedDeviceMeta(),
+  );
 
   // Zero-Google-login encrypted read-only Meeting Pass state
   const [passModeOpen, setPassModeOpen] = useState(false);
@@ -137,13 +135,19 @@ function AgendaApp() {
     }));
   }, []);
 
+  const effectiveUid = useCallback(
+    (target?: User | null) => (linkSession?.ownerUid ?? target?.uid ?? user?.uid ?? ''),
+    [linkSession, user],
+  );
+
   const refreshWorkspace = useCallback(
     async (targetUser?: User | null) => {
       const current = targetUser ?? user;
       if (!current) return;
+      const uid = linkSession?.ownerUid ?? current.uid;
       setLoadingData(true);
       try {
-        const data = await loadWorkspaceData(current.uid, current.displayName);
+        const data = await loadWorkspaceData(uid, current.displayName);
         setWorkspace(data);
         setDeskUnlocked(true);
       } catch (err) {
@@ -157,40 +161,23 @@ function AgendaApp() {
         setLoadingData(false);
       }
     },
-    [user, notify],
+    [user, linkSession, notify],
   );
 
   const bootstrapSession = useCallback(
     async (firebaseUser: User, skipPendingCheck = false) => {
       setLoadingData(true);
       try {
-        // Gate 1: If user arrived via a scanned QR key link on their phone, wait for MobileKeyApproveScreen
-        if (!skipPendingCheck && pendingApproval) {
+        // Gate 1: If the verified owner opened a ?vincular= link (scanned QR),
+        // show the device approval screen before loading anything.
+        if (!skipPendingCheck && pendingLinkApproval) {
           const profile = await ensureUserProfile(firebaseUser.uid, firebaseUser.displayName);
           setWorkspace({ ...EMPTY_WORKSPACE, profile });
           setDeskUnlocked(false);
-          setAwaitingTempKey(false);
           return;
         }
 
-        // Gate 2: If this tab requested temporary PC mode, require a cryptographically approved mobile key
-        if (isTempModeFlagged()) {
-          const existingTemp = getActiveTempSessionMeta();
-          if (!existingTemp) {
-            setWorkspace(EMPTY_WORKSPACE);
-            setDeskUnlocked(false);
-            setActiveTempSession(null);
-            setAwaitingTempKey(true);
-            return;
-          }
-          setActiveTempSession(existingTemp);
-          setAwaitingTempKey(false);
-        } else {
-          setAwaitingTempKey(false);
-          setActiveTempSession(null);
-        }
-
-        // Gate 3: Load only the lightweight profile first so sensitive records never reach memory before unlock
+        // Gate 2: Load only the lightweight profile first so sensitive records never reach memory before unlock
         const profile = await ensureUserProfile(firebaseUser.uid, firebaseUser.displayName);
         if (profile.lockEnabled && profile.lockHash && profile.lockSalt) {
           setWorkspace({ ...EMPTY_WORKSPACE, profile });
@@ -211,11 +198,74 @@ function AgendaApp() {
         setLoadingData(false);
       }
     },
-    [notify, pendingApproval],
+    [notify, pendingLinkApproval],
+  );
+
+  // Linked PC (anonymous Firebase session) bootstrap: verify the stored
+  // device link is still active, then load the owner's workspace.
+  const enterLinkedWorkspace = useCallback(
+    async (meta: LinkedDeviceMeta) => {
+      setLoadingData(true);
+      try {
+        const device = await getLinkedDevice(meta.ownerUid, meta.deviceId);
+        if (!device || device.status !== 'active') {
+          clearLinkedDeviceMeta();
+          setLinkSession(null);
+          setAwaitingLinkDevice(true);
+          setWorkspace(EMPTY_WORKSPACE);
+          setDeskUnlocked(false);
+          return;
+        }
+        setLinkSession(meta);
+        void touchLinkedDevice(meta.ownerUid, meta.deviceId);
+        const profile = await ensureUserProfile(meta.ownerUid);
+        if (profile.lockEnabled && profile.lockHash && profile.lockSalt) {
+          setWorkspace({ ...EMPTY_WORKSPACE, profile });
+          setDeskUnlocked(false);
+        } else {
+          const data = await loadWorkspaceData(meta.ownerUid);
+          setWorkspace(data);
+          setDeskUnlocked(true);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('Quota exceeded')) {
+          notify('Se alcanzó el límite diario gratuito de la base de datos.', 'error');
+        } else {
+          notify('No se pudo verificar la vinculación de esta computadora.', 'error');
+        }
+        clearLinkedDeviceMeta();
+        setLinkSession(null);
+        setAwaitingLinkDevice(true);
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [notify],
   );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      // Anonymous sessions belong to linked PCs only: they never count as
+      // "signed in" owners and must not pass the email-verified gate.
+      if (firebaseUser?.isAnonymous) {
+        setUser(firebaseUser);
+        setAuthReady(true);
+        setAwaitingLinkDevice(false);
+        void (async () => {
+          const meta = getLinkedDeviceMeta();
+          if (meta && meta.deviceId === firebaseUser.uid) {
+            await enterLinkedWorkspace(meta);
+          } else {
+            clearLinkedDeviceMeta();
+            setLinkSession(null);
+            setWorkspace(EMPTY_WORKSPACE);
+            setDeskUnlocked(false);
+            setAwaitingLinkDevice(true);
+          }
+        })();
+        return;
+      }
       if (firebaseUser && !firebaseUser.emailVerified) {
         setAuthError('Tu cuenta necesita correo electrónico verificado para ingresar.');
         void signOut(auth);
@@ -223,20 +273,22 @@ function AgendaApp() {
         setAuthReady(true);
         setWorkspace(EMPTY_WORKSPACE);
         setDeskUnlocked(false);
-        setAwaitingTempKey(false);
-        setActiveTempSession(null);
+        setAwaitingLinkDevice(false);
+        setLinkSession(null);
         return;
       }
       setUser(firebaseUser);
       setAuthReady(true);
       if (firebaseUser) {
         setDeskUnlocked(false);
+        setAwaitingLinkDevice(false);
+        setLinkSession(null);
         void bootstrapSession(firebaseUser);
       } else {
         setWorkspace(EMPTY_WORKSPACE);
         setDeskUnlocked(false);
-        setAwaitingTempKey(false);
-        setActiveTempSession(null);
+        setAwaitingLinkDevice(false);
+        setLinkSession(null);
       }
     });
     return unsub;
@@ -265,26 +317,18 @@ function AgendaApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [deskUnlocked, workspace.profile?.lockEnabled, lockDesk]);
 
-  // Automatic inactivity lock: 2 min on temporary PCs, 10 min on personal device with lock enabled
+  // Automatic inactivity lock: 10 min idle on devices with the personal lock enabled
   useEffect(() => {
     if (!user || !deskUnlocked) return;
-    if (!workspace.profile?.lockEnabled && !activeTempSession) return;
-    const IDLE_MS = activeTempSession ? 2 * 60 * 1000 : 10 * 60 * 1000;
+    if (!workspace.profile?.lockEnabled) return;
+    const IDLE_MS = 10 * 60 * 1000;
     let timer = window.setTimeout(() => {
-      if (activeTempSession && !workspace.profile?.lockEnabled) {
-        void handleEndTempSession('Sesión temporal cerrada por inactividad.');
-      } else {
-        lockDesk();
-      }
+      lockDesk();
     }, IDLE_MS);
     const resetTimer = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (activeTempSession && !workspace.profile?.lockEnabled) {
-          void handleEndTempSession('Sesión temporal cerrada por inactividad.');
-        } else {
-          lockDesk();
-        }
+        lockDesk();
       }, IDLE_MS);
     };
     const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'];
@@ -294,16 +338,14 @@ function AgendaApp() {
       for (const ev of events) window.removeEventListener(ev, resetTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, workspace.profile?.lockEnabled, deskUnlocked, activeTempSession, lockDesk]);
+  }, [user, workspace.profile?.lockEnabled, deskUnlocked, lockDesk]);
 
-  const handleSignIn = async (tempMode = false) => {
+  const handleSignIn = async () => {
     setAuthError(null);
     try {
-      await setPersistence(auth, tempMode ? browserSessionPersistence : browserLocalPersistence);
-      setTempModeFlagged(tempMode);
+      await setPersistence(auth, browserLocalPersistence);
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setTempModeFlagged(false);
       const code =
         err && typeof err === 'object' && 'code' in err
           ? String((err as { code?: unknown }).code)
@@ -326,64 +368,70 @@ function AgendaApp() {
     }
   };
 
-  const handleSignOut = async () => {
-    const tempId = activeTempSession?.sessionId;
-    if (tempId && user) {
-      try {
-        await revokeTempSession(user.uid, tempId);
-      } catch {
-        // Ignore if already revoked/deleted
+  // Starts an anonymous Firebase session on this PC so it can create a
+  // pairing request. onAuthStateChanged then routes to the QR screen.
+  const handleStartLinkDevice = async () => {
+    setAuthError(null);
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+      await signInAnonymously(auth);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'El acceso anónimo no está habilitado. Actívalo en Firebase → Authentication → Sign-in method → Anónimo.',
+        );
+        return;
       }
+      setAuthError('No se pudo iniciar la vinculación de este dispositivo.');
     }
-    setTempModeFlagged(false);
-    setAwaitingTempKey(false);
-    setActiveTempSession(null);
+  };
+
+  const handleSignOut = async () => {
+    clearLinkedDeviceMeta();
+    setLinkSession(null);
+    setAwaitingLinkDevice(false);
     await signOut(auth);
     setWorkspace(EMPTY_WORKSPACE);
     setDeskUnlocked(false);
     setActiveSection('inicio');
   };
 
-  const handleEndTempSession = useCallback(
-    async (reason?: string) => {
-      const tempId = activeTempSession?.sessionId;
-      if (tempId && user) {
-        try {
-          await revokeTempSession(user.uid, tempId);
-        } catch {
-          // Ignore network error on forced logout
-        }
-      }
-      setTempModeFlagged(false);
-      setAwaitingTempKey(false);
-      setActiveTempSession(null);
-      setWorkspace(EMPTY_WORKSPACE);
-      setDeskUnlocked(false);
-      await signOut(auth);
-      if (reason) setAuthError(reason);
-    },
-    [activeTempSession?.sessionId, user],
-  );
+  // Forgets the stored link and shows the QR screen again (revoked or
+  // manually unlinked from this PC). The anonymous session is kept.
+  const handleUnlinkThisDevice = useCallback(() => {
+    clearLinkedDeviceMeta();
+    setLinkSession(null);
+    setAwaitingLinkDevice(true);
+    setWorkspace(EMPTY_WORKSPACE);
+    setDeskUnlocked(false);
+    setActiveSection('inicio');
+    notify('Esta computadora fue desvinculada de tu agenda.');
+  }, [notify]);
 
-  // Real-time remote revocation & expiration watcher for active temporary PC session (1 doc)
+  // Real-time revocation watcher: if the phone disconnects this PC (or the
+  // device doc disappears), the anonymous session loses access instantly.
   useEffect(() => {
-    if (!user || !activeTempSession) return;
-    const tick = window.setInterval(() => {
-      setNowTick(Date.now());
-      if (activeTempSession.expiresAtMs <= Date.now()) {
-        void handleEndTempSession('El tiempo del acceso temporal terminó. Vuelve a escanear la llave.');
-      }
-    }, 15000);
-    const unsub = subscribeTempSession(user.uid, activeTempSession.sessionId, (record) => {
-      if (!record || record.status !== 'approved') {
-        void handleEndTempSession('Esta sesión temporal fue cerrada desde tu celular.');
-      }
-    });
-    return () => {
-      window.clearInterval(tick);
-      unsub();
-    };
-  }, [user, activeTempSession, handleEndTempSession]);
+    if (!user?.isAnonymous || !linkSession) return;
+    const unsub = subscribeLinkedDevice(
+      linkSession.ownerUid,
+      linkSession.deviceId,
+      (record) => {
+        if (!record || record.status !== 'active') {
+          handleUnlinkThisDevice();
+          notify('Este dispositivo fue desvinculado desde tu celular.', 'error');
+        }
+      },
+      () => {
+        // Listener errors are handled by the next read/write; do nothing.
+      },
+    );
+    return unsub;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, linkSession]);
 
   const handleNavigate = useCallback((section: NavSection, itemId?: string) => {
     setActiveSection(section);
@@ -449,14 +497,15 @@ function AgendaApp() {
     return (
       <LoginScreen
         onSignIn={handleSignIn}
+        onStartLinkDevice={handleStartLinkDevice}
         onOpenMeetingPass={() => setPassModeOpen(true)}
         error={authError}
-        pendingMobileKey={Boolean(pendingApproval)}
+        pendingMobileKey={Boolean(pendingLinkApproval)}
       />
     );
   }
 
-  if (loadingData && !workspace.profile && !awaitingTempKey) {
+  if (loadingData && !workspace.profile && !awaitingLinkDevice) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F6F7F9]">
         <div className="text-center">
@@ -469,33 +518,42 @@ function AgendaApp() {
     );
   }
 
-  // Mobile approval screen when QR key link is opened on the owner's phone
-  if (pendingApproval) {
+  // Owner's phone approves a scanned PC pairing QR (?vincular= link)
+  if (pendingLinkApproval && !user.isAnonymous) {
     return (
-      <MobileKeyApproveScreen
+      <DeviceApproveScreen
         uid={user.uid}
         profile={workspace.profile}
-        params={pendingApproval}
+        params={pendingLinkApproval}
         onDone={() => {
-          setPendingApproval(null);
-          void bootstrapSession(user, true);
+          setPendingLinkApproval(null);
+          // Identity was already verified inside DeviceApproveScreen
+          // (password or biometric when the desk lock is enabled), so load
+          // the full workspace directly instead of asking for the lock again.
+          setLoadingData(true);
+          void loadWorkspaceData(user.uid, user.displayName)
+            .then((data) => {
+              setWorkspace(data);
+              setDeskUnlocked(true);
+            })
+            .catch(() => {
+              notify('La computadora fue autorizada. Toca para cargar tu agenda.', 'error');
+              void bootstrapSession(user, true);
+            })
+            .finally(() => setLoadingData(false));
         }}
       />
     );
   }
 
-  // Temporary PC waits here with ZERO workspace data until approved by the owner's phone
-  if (awaitingTempKey) {
+  // Anonymous PC session without a valid link: show the pairing QR screen.
+  // ZERO workspace data is loaded until the phone approves the request.
+  if (user.isAnonymous && (!linkSession || awaitingLinkDevice)) {
     return (
-      <TempKeyWaitScreen
-        uid={user.uid}
-        userEmail={user.email}
-        onApproved={(sessionId, sessionExpiresAtMs) => {
-          saveActiveTempSessionMeta(sessionId, sessionExpiresAtMs);
-          setActiveTempSession({ sessionId, expiresAtMs: sessionExpiresAtMs });
-          setAwaitingTempKey(false);
-          setNowTick(Date.now());
-          void refreshWorkspace(user);
+      <LinkDeviceWaitScreen
+        onLinked={(meta) => {
+          setAwaitingLinkDevice(false);
+          void enterLinkedWorkspace(meta);
         }}
         onCancelSignOut={() => {
           void handleSignOut();
@@ -516,10 +574,7 @@ function AgendaApp() {
     );
   }
 
-  const uid = user.uid;
-  const tempMinutesLeft = activeTempSession
-    ? Math.max(1, Math.ceil((activeTempSession.expiresAtMs - nowTick) / 60000))
-    : null;
+  const uid = effectiveUid();
 
   return (
     <>
@@ -530,10 +585,7 @@ function AgendaApp() {
         urgentDeadlinesCount={urgentDeadlinesCount}
         onOpenSearch={() => setSearchOpen(true)}
         onLockDesk={lockDesk}
-        tempSessionMinutesLeft={tempMinutesLeft}
-        onEndTempSession={() => {
-          void handleEndTempSession();
-        }}
+        linkedDevice={Boolean(linkSession)}
       >
         {activeSection === 'inicio' && (
           <DashboardView
@@ -851,7 +903,9 @@ function AgendaApp() {
             onRefreshWorkspace={() => refreshWorkspace(user)}
             onSignOut={handleSignOut}
             onNotify={notify}
-            onOpenManualApproval={(params) => setPendingApproval(params)}
+            isLinkedDevice={Boolean(linkSession)}
+            onUnlinkThisDevice={handleUnlinkThisDevice}
+            onOpenManualLink={(params) => setPendingLinkApproval(params)}
           />
         )}
       </AppShell>
