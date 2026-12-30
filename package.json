@@ -1,0 +1,69 @@
+{
+  "name": "mi-agenda-juridica",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "tsc --noEmit",
+    "icons": "node scripts/generate-icons.mjs",
+    "electron:dev": "npm run build && electron .",
+    "dist:win": "npm run icons && npm run build && electron-builder --win",
+    "deploy:pages": "npx wrangler pages deploy dist --project-name=tu-agenda"
+  },
+  "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/qrcode": "^1.5.6",
+    "@vitejs/plugin-react": "^6.1.1",
+    "firebase": "^13.5.1",
+    "lucide-react": "^0.546.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "recharts": "^3.11.3",
+    "vite": "^8.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.28.0",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "eslint": "^10.17.0"
+  },
+  "build": {
+    "appId": "dev.grupogalan.miagendajuridica",
+    "productName": "Mi Agenda Jurídica",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "public/icons/icon-512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Mi Agenda Jurídica",
+      "artifactName": "Mi-Agenda-Juridica-${version}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "Mi-Agenda-Juridica-${version}-Portable.${ext}"
+    }
+  }
+}

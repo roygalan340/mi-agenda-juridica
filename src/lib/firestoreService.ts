@@ -1,0 +1,807 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ACTIVITY_TYPES,
+  CASE_STATUSES,
+  CASE_SUBJECTS,
+  ClientRecord,
+  CURRENCIES,
+  CurrencyCode,
+  DEADLINE_RULES,
+  DEADLINE_STATUSES,
+  DeadlineRecord,
+  DOCUMENT_CATEGORIES,
+  DOCUMENT_STATUSES,
+  FeePayment,
+  FeeRecord,
+  HEARING_STATUSES,
+  HearingRecord,
+  LegalCaseRecord,
+  LegalDocumentRecord,
+  NoteRecord,
+  PRIORITIES,
+  PROCEEDING_TYPES,
+  ProceedingRecord,
+  UserProfile,
+  WorkspaceData,
+} from '../types';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import { generateSafeId, safeExternalUrl, todayISO } from './utils';
+
+const CURRENCY_SET = new Set<string>(CURRENCIES.map((c) => c.code));
+const SUBJECT_SET = new Set<string>(CASE_SUBJECTS);
+const CASE_STATUS_SET = new Set<string>(CASE_STATUSES);
+const PRIORITY_SET = new Set<string>(PRIORITIES);
+const ACTIVITY_SET = new Set<string>(ACTIVITY_TYPES);
+const HEARING_STATUS_SET = new Set<string>(HEARING_STATUSES);
+const DEADLINE_RULE_SET = new Set<string>(DEADLINE_RULES);
+const DEADLINE_STATUS_SET = new Set<string>(DEADLINE_STATUSES);
+const PROCEEDING_SET = new Set<string>(PROCEEDING_TYPES);
+const DOC_CATEGORY_SET = new Set<string>(DOCUMENT_CATEGORIES);
+const DOC_STATUS_SET = new Set<string>(DOCUMENT_STATUSES);
+
+function clip(val: unknown, max: number): string {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, max);
+}
+
+function clampNum(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(n, 1_000_000_000);
+}
+
+function safeIdOrFallback(raw: unknown, prefix: string): string {
+  if (typeof raw === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(raw)) {
+    return raw;
+  }
+  return generateSafeId(prefix);
+}
+
+function pickCurrency(val: unknown, fallback: CurrencyCode = 'USD'): CurrencyCode {
+  return typeof val === 'string' && CURRENCY_SET.has(val) ? (val as CurrencyCode) : fallback;
+}
+
+function sanitizePayments(raw: unknown): FeePayment[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 50).map((p) => {
+    const obj = typeof p === 'object' && p !== null ? (p as Record<string, unknown>) : {};
+    return {
+      id: safeIdOrFallback(obj.id, 'pay'),
+      date: clip(obj.date, 20) || todayISO(),
+      amount: clampNum(obj.amount),
+      method: clip(obj.method, 60),
+      note: clip(obj.note, 200),
+    };
+  });
+}
+
+function cleanClientPayload(uid: string, input: Partial<ClientRecord>) {
+  return {
+    ownerId: uid,
+    fullName: clip(input.fullName, 160) || 'Cliente sin nombre',
+    idNumber: clip(input.idNumber, 60),
+    phone: clip(input.phone, 40),
+    whatsapp: clip(input.whatsapp, 40),
+    email: clip(input.email, 160),
+    address: clip(input.address, 240),
+    occupation: clip(input.occupation, 120),
+    notes: clip(input.notes, 2000),
+  };
+}
+
+function cleanCasePayload(uid: string, input: Partial<LegalCaseRecord>) {
+  return {
+    ownerId: uid,
+    caseNumber: clip(input.caseNumber, 80),
+    internalCode: clip(input.internalCode, 60),
+    title: clip(input.title, 240) || 'Expediente sin carátula',
+    subject: SUBJECT_SET.has(input.subject || '') ? input.subject! : 'Civil',
+    processType: clip(input.processType, 120),
+    court: clip(input.court, 180),
+    courtNumber: clip(input.courtNumber, 40),
+    city: clip(input.city, 100),
+    judge: clip(input.judge, 140),
+    secretary: clip(input.secretary, 140),
+    startDate: clip(input.startDate, 20),
+    status: CASE_STATUS_SET.has(input.status || '') ? input.status! : 'Activo',
+    priority: PRIORITY_SET.has(input.priority || '') ? input.priority! : 'Media',
+    clientId: clip(input.clientId, 128),
+    plaintiff: clip(input.plaintiff, 200),
+    defendant: clip(input.defendant, 200),
+    complainant: clip(input.complainant, 200),
+    reported: clip(input.reported, 200),
+    accused: clip(input.accused, 200),
+    victim: clip(input.victim, 200),
+    opposingCounsel: clip(input.opposingCounsel, 200),
+    otherParties: clip(input.otherParties, 600),
+    lastAction: clip(input.lastAction, 400),
+    lastActionDate: clip(input.lastActionDate, 20),
+    nextAction: clip(input.nextAction, 400),
+    currentSituation: clip(input.currentSituation, 1000),
+    observations: clip(input.observations, 2000),
+    nextSteps: clip(input.nextSteps, 1000),
+  };
+}
+
+function cleanHearingPayload(uid: string, input: Partial<HearingRecord>) {
+  return {
+    ownerId: uid,
+    title: clip(input.title, 200) || 'Actividad programada',
+    activityType: ACTIVITY_SET.has(input.activityType || '')
+      ? input.activityType!
+      : 'Audiencia judicial',
+    date: clip(input.date, 20) || todayISO(),
+    time: clip(input.time, 10),
+    location: clip(input.location, 200),
+    caseId: clip(input.caseId, 128),
+    clientId: clip(input.clientId, 128),
+    description: clip(input.description, 1500),
+    importance: PRIORITY_SET.has(input.importance || '') ? input.importance! : 'Media',
+    reminder: clip(input.reminder, 60) || '1 día antes',
+    status: HEARING_STATUS_SET.has(input.status || '') ? input.status! : 'Programada',
+  };
+}
+
+function cleanDeadlinePayload(uid: string, input: Partial<DeadlineRecord>) {
+  return {
+    ownerId: uid,
+    deadlineType: clip(input.deadlineType, 160) || 'Plazo procesal',
+    caseId: clip(input.caseId, 128),
+    notificationDate: clip(input.notificationDate, 20),
+    startDate: clip(input.startDate, 20),
+    daysCount: clampNum(input.daysCount ?? 0),
+    dayRule: DEADLINE_RULE_SET.has(input.dayRule || '') ? input.dayRule! : 'Manual',
+    dueDate: clip(input.dueDate, 20) || todayISO(),
+    status: DEADLINE_STATUS_SET.has(input.status || '') ? input.status! : 'Pendiente',
+    observations: clip(input.observations, 1500),
+  };
+}
+
+function cleanProceedingPayload(uid: string, input: Partial<ProceedingRecord>) {
+  return {
+    ownerId: uid,
+    caseId: clip(input.caseId, 128),
+    date: clip(input.date, 20) || todayISO(),
+    actionType: PROCEEDING_SET.has(input.actionType || '')
+      ? input.actionType!
+      : 'Presentación de memorial',
+    description: clip(input.description, 1500) || 'Actuación registrada',
+    result: clip(input.result, 500),
+    observations: clip(input.observations, 1500),
+  };
+}
+
+function cleanFileName(raw: unknown): string {
+  const cleaned = clip(raw, 240).replace(/\.\./g, '').replace(/[/\\]/g, '_');
+  return cleaned;
+}
+
+function cleanDocumentPayload(uid: string, input: Partial<LegalDocumentRecord>) {
+  const safeUrl = safeExternalUrl(input.externalUrl) || '';
+  return {
+    ownerId: uid,
+    title: clip(input.title, 200) || 'Documento sin título',
+    category: DOC_CATEGORY_SET.has(input.category || '') ? input.category! : 'Otro',
+    caseId: clip(input.caseId, 128),
+    status: DOC_STATUS_SET.has(input.status || '') ? input.status! : 'Pendiente',
+    date: clip(input.date, 10) || todayISO(),
+    fileName: cleanFileName(input.fileName),
+    fileType: clip(input.fileType, 120),
+    fileSize: clampNum(input.fileSize ?? 0),
+    hasLocalBlob: Boolean(input.hasLocalBlob),
+    externalUrl: safeUrl.slice(0, 500),
+    observations: clip(input.observations, 1200),
+  };
+}
+
+function cleanNotePayload(uid: string, input: Partial<NoteRecord>) {
+  const kind = input.kind === 'Recordatorio' || input.kind === 'Tarea' ? input.kind : 'Nota';
+  return {
+    ownerId: uid,
+    title: clip(input.title, 180),
+    content: clip(input.content, 3000) || 'Sin contenido',
+    kind,
+    priority: PRIORITY_SET.has(input.priority || '') ? input.priority! : 'Media',
+    dueDate: clip(input.dueDate, 20),
+    completed: Boolean(input.completed),
+    pinned: Boolean(input.pinned),
+    caseId: clip(input.caseId, 128),
+    clientId: clip(input.clientId, 128),
+  };
+}
+
+function cleanFeePayload(uid: string, input: Partial<FeeRecord>) {
+  return {
+    ownerId: uid,
+    concept: clip(input.concept, 200) || 'Honorarios profesionales',
+    clientId: clip(input.clientId, 128),
+    caseId: clip(input.caseId, 128),
+    currency: pickCurrency(input.currency, 'USD'),
+    agreedAmount: clampNum(input.agreedAmount),
+    payments: sanitizePayments(input.payments),
+    observations: clip(input.observations, 1200),
+  };
+}
+
+// ------------------------------------------------------------------
+// Profile
+// ------------------------------------------------------------------
+export async function ensureUserProfile(
+  uid: string,
+  displayName?: string | null,
+): Promise<UserProfile> {
+  const ref = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      return snap.data() as UserProfile;
+    }
+    const profilePayload = {
+      ownerId: uid,
+      lawyerName: clip(displayName || 'Abogado/a', 120),
+      title: 'Abog.',
+      officeName: 'Despacho Personal',
+      defaultCity: '',
+      defaultCurrency: 'USD' as CurrencyCode,
+      lockEnabled: false,
+      lockSalt: '',
+      lockHash: '',
+      seededDemo: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(ref, profilePayload);
+    return { ...profilePayload };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function updateUserProfile(
+  uid: string,
+  updates: Partial<Omit<UserProfile, 'ownerId' | 'createdAt' | 'updatedAt'>>,
+): Promise<void> {
+  const ref = doc(db, 'users', uid);
+  const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (updates.lawyerName !== undefined) clean.lawyerName = clip(updates.lawyerName, 120);
+  if (updates.title !== undefined) clean.title = clip(updates.title, 40);
+  if (updates.officeName !== undefined) clean.officeName = clip(updates.officeName, 120);
+  if (updates.defaultCity !== undefined) clean.defaultCity = clip(updates.defaultCity, 100);
+  if (updates.defaultCurrency !== undefined)
+    clean.defaultCurrency = pickCurrency(updates.defaultCurrency);
+  if (updates.lockEnabled !== undefined) clean.lockEnabled = Boolean(updates.lockEnabled);
+  if (updates.lockSalt !== undefined) clean.lockSalt = clip(updates.lockSalt, 128);
+  if (updates.lockHash !== undefined) clean.lockHash = clip(updates.lockHash, 256);
+  if (updates.seededDemo !== undefined) clean.seededDemo = Boolean(updates.seededDemo);
+
+  try {
+    await updateDoc(ref, clean);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Full Workspace One-Time Fetch (Quota-Efficient)
+// ------------------------------------------------------------------
+async function fetchScopedCollection<T>(
+  uid: string,
+  subcollection: string,
+  maxItems = 250,
+): Promise<T[]> {
+  const path = `users/${uid}/${subcollection}`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, subcollection),
+      where('ownerId', '==', uid),
+      limit(maxItems),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as T);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function loadWorkspaceData(
+  uid: string,
+  displayName?: string | null,
+): Promise<WorkspaceData> {
+  const [profile, clients, cases, hearings, deadlines, proceedings, documents, notes, fees] =
+    await Promise.all([
+      ensureUserProfile(uid, displayName),
+      fetchScopedCollection<ClientRecord>(uid, 'clients', 300),
+      fetchScopedCollection<LegalCaseRecord>(uid, 'cases', 300),
+      fetchScopedCollection<HearingRecord>(uid, 'hearings', 400),
+      fetchScopedCollection<DeadlineRecord>(uid, 'deadlines', 300),
+      fetchScopedCollection<ProceedingRecord>(uid, 'proceedings', 500),
+      fetchScopedCollection<LegalDocumentRecord>(uid, 'documents', 400),
+      fetchScopedCollection<NoteRecord>(uid, 'notes', 400),
+      fetchScopedCollection<FeeRecord>(uid, 'fees', 300),
+    ]);
+
+  return {
+    profile,
+    clients: clients.sort((a, b) => a.fullName.localeCompare(b.fullName, 'es')),
+    cases: cases.sort((a, b) => (b.startDate || '').localeCompare(a.startDate || '')),
+    hearings: hearings.sort((a, b) =>
+      `${a.date} ${a.time || ''}`.localeCompare(`${b.date} ${b.time || ''}`),
+    ),
+    deadlines: deadlines.sort((a, b) => a.dueDate.localeCompare(b.dueDate)),
+    proceedings: proceedings.sort((a, b) => b.date.localeCompare(a.date)),
+    documents: documents.sort((a, b) => (b.date || '').localeCompare(a.date || '')),
+    notes: notes.sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+    fees: fees.sort((a, b) => a.concept.localeCompare(b.concept, 'es')),
+  };
+}
+
+// ------------------------------------------------------------------
+// Generic CRUD helpers
+// ------------------------------------------------------------------
+type CollectionKey =
+  | 'clients'
+  | 'cases'
+  | 'hearings'
+  | 'deadlines'
+  | 'proceedings'
+  | 'documents'
+  | 'notes'
+  | 'fees';
+
+function sanitizeByCollection(
+  key: CollectionKey,
+  uid: string,
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  switch (key) {
+    case 'clients':
+      return cleanClientPayload(uid, payload);
+    case 'cases':
+      return cleanCasePayload(uid, payload);
+    case 'hearings':
+      return cleanHearingPayload(uid, payload);
+    case 'deadlines':
+      return cleanDeadlinePayload(uid, payload);
+    case 'proceedings':
+      return cleanProceedingPayload(uid, payload);
+    case 'documents':
+      return cleanDocumentPayload(uid, payload);
+    case 'notes':
+      return cleanNotePayload(uid, payload);
+    case 'fees':
+      return cleanFeePayload(uid, payload);
+  }
+}
+
+export async function createEntity<T extends { id: string }>(
+  uid: string,
+  key: CollectionKey,
+  input: Omit<T, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+  explicitId?: string,
+): Promise<T> {
+  const id = safeIdOrFallback(explicitId, key.slice(0, 3));
+  const path = `users/${uid}/${key}/${id}`;
+  const cleaned = sanitizeByCollection(key, uid, input as Record<string, unknown>);
+  try {
+    await setDoc(doc(db, 'users', uid, key, id), {
+      ...cleaned,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { ...cleaned, id } as unknown as T;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateEntity<T extends { id: string }>(
+  uid: string,
+  key: CollectionKey,
+  id: string,
+  input: Omit<T, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+): Promise<T> {
+  const path = `users/${uid}/${key}/${id}`;
+  const cleaned = sanitizeByCollection(key, uid, input as Record<string, unknown>);
+  const { ownerId: _ignored, ...mutableFields } = cleaned;
+  void _ignored;
+  try {
+    await updateDoc(doc(db, 'users', uid, key, id), {
+      ...mutableFields,
+      updatedAt: serverTimestamp(),
+    });
+    return { ...cleaned, id } as unknown as T;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteEntity(uid: string, key: CollectionKey, id: string): Promise<void> {
+  const path = `users/${uid}/${key}/${id}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, key, id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ------------------------------------------------------------------
+// Backup Export & Validated Restore
+// ------------------------------------------------------------------
+export interface BackupEnvelope {
+  app: 'MI_AGENDA_JURIDICA';
+  version: number;
+  exportedAt: string;
+  data: {
+    profile: Partial<UserProfile> | null;
+    clients: ClientRecord[];
+    cases: LegalCaseRecord[];
+    hearings: HearingRecord[];
+    deadlines: DeadlineRecord[];
+    proceedings: ProceedingRecord[];
+    documents: LegalDocumentRecord[];
+    notes: NoteRecord[];
+    fees: FeeRecord[];
+  };
+}
+
+export function buildBackupEnvelope(workspace: WorkspaceData): BackupEnvelope {
+  const cleanProfile = workspace.profile
+    ? {
+        lawyerName: workspace.profile.lawyerName,
+        title: workspace.profile.title || '',
+        officeName: workspace.profile.officeName || '',
+        defaultCity: workspace.profile.defaultCity || '',
+        defaultCurrency: workspace.profile.defaultCurrency,
+      }
+    : null;
+
+  return {
+    app: 'MI_AGENDA_JURIDICA',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: {
+      profile: cleanProfile,
+      clients: workspace.clients.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      cases: workspace.cases.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      hearings: workspace.hearings.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      deadlines: workspace.deadlines.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      proceedings: workspace.proceedings.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      documents: workspace.documents.map(({ createdAt: _c, updatedAt: _u, ...rest }) => ({
+        ...rest,
+        hasLocalBlob: false,
+      })),
+      notes: workspace.notes.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+      fees: workspace.fees.map(({ createdAt: _c, updatedAt: _u, ...rest }) => rest),
+    },
+  };
+}
+
+export async function restoreBackupToFirestore(
+  uid: string,
+  backup: BackupEnvelope,
+): Promise<{ imported: number }> {
+  const collections: CollectionKey[] = [
+    'clients',
+    'cases',
+    'hearings',
+    'deadlines',
+    'proceedings',
+    'documents',
+    'notes',
+    'fees',
+  ];
+
+  const ops: { key: CollectionKey; id: string; payload: Record<string, unknown> }[] = [];
+  for (const key of collections) {
+    const items = backup.data[key];
+    if (!Array.isArray(items)) continue;
+    for (const rawItem of items.slice(0, 300)) {
+      const obj = rawItem as unknown as Record<string, unknown>;
+      const id = safeIdOrFallback(obj.id, key.slice(0, 3));
+      const payload = sanitizeByCollection(key, uid, obj);
+      if (key === 'documents') {
+        payload.hasLocalBlob = false;
+      }
+      ops.push({ key, id, payload });
+    }
+  }
+
+  // Commit in batches of 400 (Firestore limit is 500)
+  for (let i = 0; i < ops.length; i += 400) {
+    const slice = ops.slice(i, i + 400);
+    const batch = writeBatch(db);
+    for (const op of slice) {
+      batch.set(doc(db, 'users', uid, op.key, op.id), {
+        ...op.payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${uid}/restore_batch`);
+    }
+  }
+
+  if (backup.data.profile) {
+    await updateUserProfile(uid, {
+      lawyerName: backup.data.profile.lawyerName,
+      title: backup.data.profile.title,
+      officeName: backup.data.profile.officeName,
+      defaultCity: backup.data.profile.defaultCity,
+      defaultCurrency: backup.data.profile.defaultCurrency,
+    });
+  }
+
+  return { imported: ops.length };
+}
+
+// ------------------------------------------------------------------
+// Optional Explicit One-Time Sample Data (ONLY when user clicks button)
+// ------------------------------------------------------------------
+export async function seedSampleLegalData(uid: string): Promise<void> {
+  const today = new Date();
+  const shiftISO = (offsetDays: number) => {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + offsetDays);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate(),
+    ).padStart(2, '0')}`;
+  };
+
+  const c1 = 'cl_ejemplo_1';
+  const c2 = 'cl_ejemplo_2';
+  const exp1 = 'exp_ejemplo_1';
+  const exp2 = 'exp_ejemplo_2';
+
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, 'users', uid, 'clients', c1), {
+    ...cleanClientPayload(uid, {
+      fullName: 'María Elena Mendoza Quispe',
+      idNumber: '4821930 LP',
+      phone: '+591 2 2458190',
+      whatsapp: '+591 71548290',
+      email: 'maria.mendoza@ejemplo.local',
+      address: 'Av. 6 de Agosto 2410, Sopocachi',
+      occupation: 'Arquitecta independiente',
+      notes: 'Prefiere recibir resúmenes breves por WhatsApp antes de las audiencias.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'clients', c2), {
+    ...cleanClientPayload(uid, {
+      fullName: 'Roberto Carlos Salgado Paredes',
+      idNumber: '6104825 SC',
+      phone: '+591 3 3412090',
+      whatsapp: '+591 76012480',
+      email: 'roberto.salgado@ejemplo.local',
+      address: 'Calle Libertad 540, Of. 2B',
+      occupation: 'Comerciante',
+      notes: 'Traerá facturas originales en la próxima reunión.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'cases', exp1), {
+    ...cleanCasePayload(uid, {
+      caseNumber: 'NUREJ 201948210',
+      internalCode: 'CIV-2026-014',
+      title: 'Mendoza Quispe c/ Constructora del Valle S.R.L.',
+      subject: 'Civil',
+      processType: 'Ordinario — Resolución de contrato e indemnización',
+      court: 'Juzgado Público Civil y Comercial',
+      courtNumber: '4°',
+      city: 'La Paz',
+      judge: 'Dra. Patricia Morales',
+      secretary: 'Dr. Álvaro Rojas',
+      startDate: shiftISO(-42),
+      status: 'Activo',
+      priority: 'Alta',
+      clientId: c1,
+      plaintiff: 'María Elena Mendoza Quispe',
+      defendant: 'Constructora del Valle S.R.L.',
+      opposingCounsel: 'Dr. Fernando Chávez',
+      lastAction: 'Admitida la demanda y dispuesta la citación mediante cédula.',
+      lastActionDate: shiftISO(-6),
+      nextAction: 'Controlar plazo de contestación y preparar prueba pericial.',
+      currentSituation: 'En etapa de contestación de la parte demandada.',
+      observations: 'Se adjuntó contrato original y peritaje fotográfico.',
+      nextSteps: 'Solicitar desarchivo de informe técnico municipal antes de la audiencia preliminar.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'cases', exp2), {
+    ...cleanCasePayload(uid, {
+      caseNumber: 'EXP-412/2026',
+      internalCode: 'LAB-2026-008',
+      title: 'Salgado Paredes c/ Distribuidora Norte',
+      subject: 'Laboral',
+      processType: 'Reincorporación y cobro de beneficios sociales',
+      court: 'Juzgado de Partido de Trabajo y Seguridad Social',
+      courtNumber: '2°',
+      city: 'Santa Cruz',
+      judge: 'Dr. Javier Torrico',
+      secretary: 'Dra. Lucía Ferrufino',
+      startDate: shiftISO(-19),
+      status: 'Activo',
+      priority: 'Media',
+      clientId: c2,
+      plaintiff: 'Roberto Carlos Salgado Paredes',
+      defendant: 'Distribuidora Norte S.A.',
+      opposingCounsel: 'Dra. Andrea Gutiérrez',
+      lastAction: 'Notificación con señalamiento de audiencia de conciliación.',
+      lastActionDate: shiftISO(-3),
+      nextAction: 'Preparar liquidación actualizada de beneficios sociales.',
+      currentSituation: 'Audiencia de conciliación señalada.',
+      observations: 'El cliente conserva boletas de pago de los últimos 24 meses.',
+      nextSteps: 'Confirmar asistencia del cliente 24 horas antes.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'hearings', 'aud_ejemplo_1'), {
+    ...cleanHearingPayload(uid, {
+      title: 'Audiencia preliminar de conciliación',
+      activityType: 'Audiencia judicial',
+      date: shiftISO(0),
+      time: '09:30',
+      location: 'Juzgado de Trabajo 2° — Sala 3',
+      caseId: exp2,
+      clientId: c2,
+      description: 'Llevar liquidación impresa en tres ejemplares y poder original.',
+      importance: 'Alta',
+      reminder: '1 hora antes',
+      status: 'Programada',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'hearings', 'aud_ejemplo_2'), {
+    ...cleanHearingPayload(uid, {
+      title: 'Reunión de revisión probatoria con María Elena',
+      activityType: 'Reunión con cliente',
+      date: shiftISO(3),
+      time: '16:00',
+      location: 'Despacho personal',
+      caseId: exp1,
+      clientId: c1,
+      description: 'Revisar presupuestos de reparación y testigos técnicos.',
+      importance: 'Media',
+      reminder: '1 día antes',
+      status: 'Programada',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'deadlines', 'plz_ejemplo_1'), {
+    ...cleanDeadlinePayload(uid, {
+      deadlineType: 'Contestación de incidente de nulidad',
+      caseId: exp1,
+      notificationDate: shiftISO(-5),
+      startDate: shiftISO(-4),
+      daysCount: 6,
+      dayRule: 'Manual',
+      dueDate: shiftISO(2),
+      status: 'Pendiente',
+      observations: 'Fecha límite verificada manualmente según cédula judicial.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'deadlines', 'plz_ejemplo_2'), {
+    ...cleanDeadlinePayload(uid, {
+      deadlineType: 'Presentación de planilla de prueba documental',
+      caseId: exp2,
+      notificationDate: shiftISO(-2),
+      startDate: shiftISO(-1),
+      daysCount: 10,
+      dayRule: 'Manual',
+      dueDate: shiftISO(6),
+      status: 'Pendiente',
+      observations: 'Adjuntar certificaciones bancarias.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'deadlines', 'plz_ejemplo_3'), {
+    ...cleanDeadlinePayload(uid, {
+      deadlineType: 'Acompañar informe pericial complementario',
+      caseId: exp1,
+      notificationDate: shiftISO(0),
+      startDate: shiftISO(0),
+      daysCount: 15,
+      dayRule: 'Manual',
+      dueDate: shiftISO(15),
+      status: 'Pendiente',
+      observations: 'Confirmar feriados locales antes de la presentación.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'proceedings', 'act_ejemplo_1'), {
+    ...cleanProceedingPayload(uid, {
+      caseId: exp1,
+      date: shiftISO(-6),
+      actionType: 'Admisión',
+      description: 'Auto de admisión de demanda ordinaria y traslado a la contraparte.',
+      result: 'Admitida sin observaciones.',
+      observations: 'Se libró comisión para citación.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'notes', 'not_ejemplo_1'), {
+    ...cleanNotePayload(uid, {
+      title: 'Revisar jurisprudencia sobre daño emergente',
+      content: 'Verificar autos supremos recientes aplicables a incumplimiento de obra civil.',
+      kind: 'Tarea',
+      priority: 'Alta',
+      dueDate: shiftISO(1),
+      completed: false,
+      pinned: true,
+      caseId: exp1,
+      clientId: c1,
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'users', uid, 'fees', 'hon_ejemplo_1'), {
+    ...cleanFeePayload(uid, {
+      concept: 'Patrocinio integral primera instancia',
+      clientId: c1,
+      caseId: exp1,
+      currency: 'USD',
+      agreedAmount: 2500,
+      payments: [
+        {
+          id: 'pay_ej_1',
+          date: shiftISO(-40),
+          amount: 1000,
+          method: 'Transferencia bancaria',
+          note: 'Anticipo inicial al firmar iguala',
+        },
+      ],
+      observations: 'Saldo restante contra sentencia de primera instancia.',
+    }),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.update(doc(db, 'users', uid), {
+    seededDemo: true,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/seed`);
+  }
+}
