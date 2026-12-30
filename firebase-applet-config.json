@@ -1,12 +1,10 @@
 {
-  "projectId": "roykola",
-  "appId": "1:668833268614:web:ba9c4baa7b6a7d52376207",
-  "apiKey": "AIzaSyA4hQughzm_uOQsUGQlVRFueVhnPSb7_y4",
-  "authDomain": "roykola.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-6793d178-b161-42b0-afc0-a1b8621e0711",
-  "storageBucket": "roykola.firebasestorage.app",
-  "messagingSenderId": "668833268614",
-  "measurementId": "",
-  "oAuthClientId": "668833268614-3mihcr2sri9rlhp0lpt5mqm8seasao7n.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "projectId": "mi-agenda-juridica",
+  "appId": "1:731700275208:web:619fed59e0578e4cf8c9bd",
+  "apiKey": "AIzaSyDIui39Qwo9oWCY9RdWLdkcJNekQPEWru0",
+  "authDomain": "mi-agenda-juridica.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "mi-agenda-juridica.firebasestorage.app",
+  "messagingSenderId": "731700275208",
+  "measurementId": ""
 }
