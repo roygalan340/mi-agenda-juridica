@@ -620,10 +620,12 @@ service cloud.firestore {
       }
 
       match /tempSessions/{sessionId} {
-        allow get: if isValidId(userId) && isValidId(sessionId) && isDataOwner(userId);
-        allow list: if isDataOwner(userId) && existing().ownerId == userId;
+        // Temporary keys remain exclusive to the verified owner: linked PCs
+        // must never read secrets (challengeHash/approvalProof) nor manage them.
+        allow get: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && existing().ownerId == userId;
         allow create: if isValidId(userId) && isValidId(sessionId)
-          && isDataOwner(userId)
+          && isVerifiedOwner(userId)
           && isValidTempSession(incoming(), userId)
           && incoming().status == 'pending'
           && (!('approvalProof' in incoming()) || incoming().approvalProof == '')
@@ -631,7 +633,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(sessionId)
-          && isDataOwner(userId)
+          && isVerifiedOwner(userId)
           && isValidTempSession(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().challengeHash == existing().challengeHash
@@ -653,7 +655,7 @@ service cloud.firestore {
               && existing().expiresAt > request.time
             )
           );
-        allow delete: if isValidId(userId) && isValidId(sessionId) && isDataOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId);
       }
 
       // ----------------------------------------------------------------
@@ -663,8 +665,13 @@ service cloud.firestore {
       // ----------------------------------------------------------------
       match /linkedDevices/{deviceId} {
         function pairingApprovedFor(pairingId, ownerId) {
+          // Only a still-'approved' (not yet consumed) pairing may create or
+          // reactivate a device. Rules evaluate get() against the committed
+          // state, so inside finalizeDeviceLink's batch the pairing is still
+          // 'approved' while the consume write lands atomically afterwards.
+          // A 'consumed' pairing can never be reused to resurrect a device.
           return pairingId is string
-            && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.status in ['approved', 'consumed']
+            && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.status == 'approved'
             && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.requestUid == request.auth.uid
             && get(/databases/$(database)/documents/pairingRequests/$(pairingId)).data.approvedBy == ownerId;
         }
@@ -697,7 +704,9 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(deviceId) && (
-          // Owner edits label or revokes/reactivates manually
+          // Owner may only disconnect (revoke) a device. Reactivation always
+          // requires a fresh QR pairing approved by the phone — the owner
+          // cannot silently re-enable a revoked PC from the console/app.
           (isVerifiedOwner(userId)
             && incoming().ownerId == existing().ownerId
             && incoming().createdAt == existing().createdAt
@@ -705,7 +714,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'deviceLabel', 'status', 'updatedAt'
             ])
-            && incoming().status in ['active', 'revoked']
+            && incoming().status == 'revoked'
             && (!('deviceLabel' in incoming())
                 || (incoming().deviceLabel is string && incoming().deviceLabel.size() <= 120)))
           ||

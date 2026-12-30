@@ -172,6 +172,13 @@ export function SettingsView({
       });
       await onRefreshWorkspace();
       onNotify('Perfil personal actualizado.');
+    } catch {
+      onNotify(
+        isLinkedDevice
+          ? 'Los dispositivos vinculados no pueden modificar el perfil del propietario.'
+          : 'No se pudo guardar el perfil.',
+        'error',
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -215,6 +222,13 @@ export function SettingsView({
           ? 'Contraseña personal actualizada.'
           : 'Bloqueo con contraseña personal activado.',
       );
+    } catch {
+      onNotify(
+        isLinkedDevice
+          ? 'Los dispositivos vinculados no pueden cambiar la seguridad de la cuenta.'
+          : 'No se pudo actualizar la contraseña personal.',
+        'error',
+      );
     } finally {
       setSavingLock(false);
     }
@@ -247,6 +261,13 @@ export function SettingsView({
       await onRefreshWorkspace();
       setCurrentPassword('');
       onNotify('Bloqueo de escritorio desactivado.');
+    } catch {
+      onNotify(
+        isLinkedDevice
+          ? 'Los dispositivos vinculados no pueden cambiar la seguridad de la cuenta.'
+          : 'No se pudo desactivar el bloqueo.',
+        'error',
+      );
     } finally {
       setSavingLock(false);
     }
