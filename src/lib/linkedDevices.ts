@@ -34,7 +34,9 @@ export interface PairingRequestRecord {
   id: string;
   requestUid: string;
   deviceHint: string;
-  code: string;
+  // Only the SHA-256 of the 6-digit code is stored. The raw code exists
+  // solely on the PC screen, so reading this doc can never reveal it.
+  codeHash?: string;
   status: PairingStatus;
   expiresAt?: Timestamp;
   approvedBy?: string;
@@ -93,6 +95,16 @@ export function getDeviceHint(): string {
 function generateSixDigitCode(): string {
   const arr = crypto.getRandomValues(new Uint32Array(1));
   return String(arr[0] % 1_000_000).padStart(6, '0');
+}
+
+// SHA-256 hex of the pairing code. Firestore only ever stores this hash,
+// so the raw 6-digit code cannot be recovered from the database.
+export async function hashPairingCode(code: string): Promise<string> {
+  const clean = code.replace(/\D/g, '').slice(0, 6);
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(clean));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export function formatCodeWithSpace(code: string): string {
@@ -182,11 +194,13 @@ export function clearLinkedDeviceMeta(): void {
 // The QR carries NO secrets or credentials: the request id only points to
 // a pending, expiring pairing document.
 // ------------------------------------------------------------------
-export function buildLinkUrl(requestId: string, code: string): string {
+export function buildLinkUrl(requestId: string): string {
   const configured = getPreferredPublicUrl();
   const baseOrigin =
     configured || (typeof window !== 'undefined' ? window.location.origin : 'https://mi-agenda-juridica.pages.dev');
-  const params = new URLSearchParams({ vincular: '1', r: requestId, c: code });
+  // The QR carries ONLY the request id. The 6-digit code exists solely on
+  // the PC screen: whoever wants to approve must physically read it there.
+  const params = new URLSearchParams({ vincular: '1', r: requestId });
   return `${baseOrigin}/?${params.toString()}`;
 }
 
@@ -241,6 +255,7 @@ export async function createPairingRequest(): Promise<{
   if (!currentUser) throw new Error('No hay sesión anónima activa.');
   const requestId = generateSafeId('lnk');
   const code = generateSixDigitCode();
+  const codeHash = await hashPairingCode(code);
   const deviceHint = getDeviceHint();
   const expiresAtMs = Date.now() + PAIRING_TTL_MS;
   const ref = doc(collection(db, 'pairingRequests'));
@@ -248,7 +263,7 @@ export async function createPairingRequest(): Promise<{
     await setDoc(ref, {
       requestUid: currentUser.uid,
       deviceHint,
-      code,
+      codeHash,
       status: 'pending',
       expiresAt: Timestamp.fromMillis(expiresAtMs),
       createdAt: serverTimestamp(),
@@ -311,7 +326,10 @@ export async function approvePairingRequest(
   if (!/^\d{6}$/.test(typedCode)) {
     return { ok: false, error: 'Escribe el código de 6 dígitos que aparece en la pantalla de la PC.' };
   }
-  if (record.code !== typedCode) {
+  // Client-side pre-check against the stored hash (the raw code is never
+  // in Firestore). Firestore rules re-verify confirmedCodeHash == codeHash.
+  const typedHash = await hashPairingCode(typedCode);
+  if (record.codeHash && record.codeHash !== typedHash) {
     return { ok: false, error: 'El código no coincide con el de la PC. Verifica la pantalla.' };
   }
   const ref = doc(db, 'pairingRequests', requestId);
@@ -319,7 +337,7 @@ export async function approvePairingRequest(
     await updateDoc(ref, {
       status: 'approved',
       approvedBy: currentUser.uid,
-      confirmedCode: typedCode,
+      confirmedCodeHash: typedHash,
       updatedAt: serverTimestamp(),
     });
     return { ok: true, ownerUid: currentUser.uid };

@@ -38,7 +38,7 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
     setCode('');
     try {
       const next = await createPairingRequest();
-      const url = buildLinkUrl(next.requestId, next.code);
+      const url = buildLinkUrl(next.requestId);
       const dataUrl = await QRCode.toDataURL(url, {
         width: 240,
         margin: 2,
@@ -117,7 +117,7 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
   const handleCopyLink = async () => {
     if (!requestId || !code) return;
     try {
-      await navigator.clipboard.writeText(buildLinkUrl(requestId, code));
+      await navigator.clipboard.writeText(buildLinkUrl(requestId));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {

@@ -404,16 +404,16 @@ service cloud.firestore {
       allow create: if isValidId(requestId)
         && isAnonymousSession()
         && request.resource.data.keys().hasAll([
-          'requestUid', 'deviceHint', 'code', 'status', 'expiresAt', 'createdAt', 'updatedAt'
+          'requestUid', 'deviceHint', 'codeHash', 'status', 'expiresAt', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.keys().hasOnly([
-          'requestUid', 'deviceHint', 'code', 'status', 'expiresAt', 'approvedBy', 'createdAt', 'updatedAt'
+          'requestUid', 'deviceHint', 'codeHash', 'status', 'expiresAt', 'approvedBy', 'confirmedCodeHash', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.requestUid == request.auth.uid
         && request.resource.data.status == 'pending'
-        && request.resource.data.code is string
-        && request.resource.data.code.size() == 6
-        && request.resource.data.code.matches('^[0-9]{6}$')
+        // Only the SHA-256 of the 6-digit code is stored: the raw code
+        // exists solely on the PC screen and can never be read back.
+        && isValidSha256Hex(request.resource.data.codeHash)
         && isOptString(request.resource.data, 'deviceHint', 120)
         && request.resource.data.expiresAt is timestamp
         && request.resource.data.expiresAt > request.time
@@ -421,23 +421,24 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
       allow update: if isValidId(requestId) && isSignedIn() && (
         // Verified owner approves or rejects a pending, unexpired request.
-        // Approval MUST echo the 6-digit code stored in the request
-        // (confirmedCode == code): the approver proves they saw the code
-        // displayed on the PC screen, not just the QR contents. approvedBy
-        // is sealed to the approver's own uid and can never change later.
+        // Approval MUST echo the SHA-256 of the 6-digit code shown on the
+        // PC screen (confirmedCodeHash == codeHash): the approver proves
+        // they physically saw that screen. The raw code is never stored,
+        // so reading the request doc cannot reveal it. approvedBy is
+        // sealed to the approver's own uid and can never change later.
         (isVerified()
           && resource.data.status == 'pending'
           && resource.data.expiresAt is timestamp
           && resource.data.expiresAt > request.time
           && request.resource.data.status in ['approved', 'rejected']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'approvedBy', 'confirmedCode', 'updatedAt'
+            'status', 'approvedBy', 'confirmedCodeHash', 'updatedAt'
           ])
           && request.resource.data.updatedAt == request.time
           && (request.resource.data.status == 'rejected'
               || (request.resource.data.approvedBy == request.auth.uid
-                  && request.resource.data.confirmedCode is string
-                  && request.resource.data.confirmedCode == resource.data.code))
+                  && isValidSha256Hex(request.resource.data.confirmedCodeHash)
+                  && request.resource.data.confirmedCodeHash == resource.data.codeHash)))
         ||
         // Requesting anonymous PC cancels or consumes its own request
         (isAnonymousSession()

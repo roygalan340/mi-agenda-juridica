@@ -5,6 +5,7 @@ import { verifyPersonalPassword } from '../../lib/crypto';
 import {
   approvePairingRequest,
   getPairingRequest,
+  hashPairingCode,
   ParsedLinkParams,
   PairingRequestRecord,
   rejectPairingRequest,
@@ -60,9 +61,12 @@ export function DeviceApproveScreen({
           setError('El código QR ya venció. Genera uno nuevo en la PC.');
           return;
         }
-        if (params.code && fetched.code !== params.code) {
-          setError('El código escaneado no coincide con el de la PC.');
-          return;
+        if (params.code && fetched.codeHash) {
+          const linkCodeHash = await hashPairingCode(params.code);
+          if (linkCodeHash !== fetched.codeHash) {
+            if (active) setError('El código escaneado no coincide con el de la PC.');
+            return;
+          }
         }
         setValidRequest(true);
       } catch {
