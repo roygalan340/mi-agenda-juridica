@@ -289,6 +289,9 @@ export function subscribePairingRequest(
 }
 
 // Phone (verified owner) approves or rejects a pending request.
+// Approval requires the 6-digit code typed by the user from the PC screen:
+// it is stored as confirmedCode and Firestore rules verify it equals the
+// code generated for the request, proving the approver saw the real PC.
 export async function approvePairingRequest(
   requestId: string,
   expectedCode: string,
@@ -304,14 +307,19 @@ export async function approvePairingRequest(
   if (expMs <= Date.now()) {
     return { ok: false, error: 'El código QR ya venció. Genera uno nuevo en la PC.' };
   }
-  if (expectedCode && record.code !== expectedCode) {
-    return { ok: false, error: 'El código de verificación no coincide con el de la PC.' };
+  const typedCode = expectedCode.replace(/\D/g, '');
+  if (!/^\d{6}$/.test(typedCode)) {
+    return { ok: false, error: 'Escribe el código de 6 dígitos que aparece en la pantalla de la PC.' };
+  }
+  if (record.code !== typedCode) {
+    return { ok: false, error: 'El código no coincide con el de la PC. Verifica la pantalla.' };
   }
   const ref = doc(db, 'pairingRequests', requestId);
   try {
     await updateDoc(ref, {
       status: 'approved',
       approvedBy: currentUser.uid,
+      confirmedCode: typedCode,
       updatedAt: serverTimestamp(),
     });
     return { ok: true, ownerUid: currentUser.uid };

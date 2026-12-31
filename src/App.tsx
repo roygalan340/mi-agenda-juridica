@@ -523,6 +523,7 @@ function AgendaApp() {
     return (
       <DeviceApproveScreen
         uid={user.uid}
+        userEmail={user.email}
         profile={workspace.profile}
         params={pendingLinkApproval}
         onDone={() => {

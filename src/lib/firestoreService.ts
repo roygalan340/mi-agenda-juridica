@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -37,7 +38,7 @@ import {
   UserProfile,
   WorkspaceData,
 } from '../types';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { generateSafeId, safeExternalUrl, todayISO } from './utils';
 
 const CURRENCY_SET = new Set<string>(CURRENCIES.map((c) => c.code));
@@ -239,6 +240,105 @@ function cleanFeePayload(uid: string, input: Partial<FeeRecord>) {
 // ------------------------------------------------------------------
 // Profile
 // ------------------------------------------------------------------
+// ------------------------------------------------------------------
+// Security settings live in users/{uid}/security/main — a separate doc
+// that Firestore rules restrict to the verified owner, so linked PCs
+// (anonymous sessions) can never read lockSalt/lockHash.
+// ------------------------------------------------------------------
+const SECURITY_DOC_PATH = (uid: string) => ['users', uid, 'security', 'main'] as const;
+
+interface SecurityProfileData {
+  ownerId?: string;
+  lockEnabled?: boolean;
+  lockSalt?: string;
+  lockHash?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+function withSecurityFields(
+  profile: UserProfile,
+  sec: { lockEnabled: boolean; lockSalt: string; lockHash: string },
+): UserProfile {
+  return {
+    ...profile,
+    lockEnabled: sec.lockEnabled,
+    lockSalt: sec.lockSalt,
+    lockHash: sec.lockHash,
+  };
+}
+
+const EMPTY_SECURITY = { lockEnabled: false, lockSalt: '', lockHash: '' };
+
+// Merges security fields into the profile for the verified owner only.
+// Linked (anonymous) devices get lock fields blanked so secrets never
+// leave Firestore for them.
+async function attachSecurityProfile(uid: string, profile: UserProfile): Promise<UserProfile> {
+  const current = auth.currentUser;
+  const isVerifiedOwnerSession =
+    Boolean(current) && !current?.isAnonymous && current?.uid === uid;
+  if (!isVerifiedOwnerSession) {
+    return withSecurityFields(profile, EMPTY_SECURITY);
+  }
+
+  try {
+    const secSnap = await getDoc(doc(db, ...SECURITY_DOC_PATH(uid)));
+    if (secSnap.exists()) {
+      const sec = secSnap.data() as SecurityProfileData;
+      return withSecurityFields(profile, {
+        lockEnabled: Boolean(sec.lockEnabled),
+        lockSalt: sec.lockSalt || '',
+        lockHash: sec.lockHash || '',
+      });
+    }
+  } catch {
+    // If the security doc cannot be read, fail closed (lock appears off
+    // only for display; writes remain owner-only in the rules).
+    return withSecurityFields(profile, EMPTY_SECURITY);
+  }
+
+  // Lazy, non-destructive migration: older profiles stored lock fields in
+  // users/{uid}. Copy them into the security doc and strip them from the
+  // public profile so linked devices stop seeing the secrets.
+  const legacySalt = profile.lockSalt || '';
+  const legacyHash = profile.lockHash || '';
+  const hasLegacyFields =
+    'lockEnabled' in profile || 'lockSalt' in profile || 'lockHash' in profile;
+  if (hasLegacyFields) {
+    const legacy = {
+      lockEnabled: Boolean(profile.lockEnabled),
+      lockSalt: legacySalt,
+      lockHash: legacyHash,
+    };
+    try {
+      await setDoc(doc(db, ...SECURITY_DOC_PATH(uid)), {
+        ownerId: uid,
+        lockEnabled: legacy.lockEnabled,
+        lockSalt: legacy.lockSalt,
+        lockHash: legacy.lockHash,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'users', uid), {
+        lockEnabled: deleteField(),
+        lockSalt: deleteField(),
+        lockHash: deleteField(),
+        updatedAt: serverTimestamp(),
+      });
+      const { lockEnabled: _le, lockSalt: _ls, lockHash: _lh, ...cleanProfile } = profile;
+      void _le;
+      void _ls;
+      void _lh;
+      return withSecurityFields(cleanProfile as UserProfile, legacy);
+    } catch {
+      // Migration is best-effort; still return merged view.
+      return withSecurityFields(profile, legacy);
+    }
+  }
+
+  return withSecurityFields(profile, EMPTY_SECURITY);
+}
+
 export async function ensureUserProfile(
   uid: string,
   displayName?: string | null,
@@ -247,7 +347,7 @@ export async function ensureUserProfile(
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      return snap.data() as UserProfile;
+      return attachSecurityProfile(uid, snap.data() as UserProfile);
     }
     const profilePayload = {
       ownerId: uid,
@@ -256,17 +356,40 @@ export async function ensureUserProfile(
       officeName: 'Despacho Personal',
       defaultCity: '',
       defaultCurrency: 'USD' as CurrencyCode,
-      lockEnabled: false,
-      lockSalt: '',
-      lockHash: '',
       seededDemo: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     await setDoc(ref, profilePayload);
-    return { ...profilePayload };
+    return attachSecurityProfile(uid, { ...profilePayload } as unknown as UserProfile);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+// Writes lock security fields to users/{uid}/security/main. Only callable
+// by the verified owner (enforced by Firestore rules).
+export async function saveSecuritySettings(
+  uid: string,
+  updates: { lockEnabled?: boolean; lockSalt?: string; lockHash?: string },
+): Promise<void> {
+  const secRef = doc(db, ...SECURITY_DOC_PATH(uid));
+  try {
+    const snap = await getDoc(secRef);
+    const prev = (snap.exists() ? snap.data() : {}) as SecurityProfileData;
+    await setDoc(secRef, {
+      ownerId: uid,
+      lockEnabled:
+        updates.lockEnabled !== undefined ? Boolean(updates.lockEnabled) : Boolean(prev.lockEnabled),
+      lockSalt:
+        updates.lockSalt !== undefined ? clip(updates.lockSalt, 128) : prev.lockSalt || '',
+      lockHash:
+        updates.lockHash !== undefined ? clip(updates.lockHash, 256) : prev.lockHash || '',
+      createdAt: prev.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/security/main`);
   }
 }
 
@@ -274,18 +397,27 @@ export async function updateUserProfile(
   uid: string,
   updates: Partial<Omit<UserProfile, 'ownerId' | 'createdAt' | 'updatedAt'>>,
 ): Promise<void> {
+  // Lock/security fields are routed to users/{uid}/security/main so they
+  // never live in the profile document readable by linked devices.
+  const { lockEnabled, lockSalt, lockHash, ...safeUpdates } = updates;
+  const hasSafeUpdates = Object.keys(safeUpdates).length > 0;
+  const hasSecurityUpdates =
+    lockEnabled !== undefined || lockSalt !== undefined || lockHash !== undefined;
+
+  if (hasSecurityUpdates) {
+    await saveSecuritySettings(uid, { lockEnabled, lockSalt, lockHash });
+  }
+  if (!hasSafeUpdates) return;
+
   const ref = doc(db, 'users', uid);
   const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
-  if (updates.lawyerName !== undefined) clean.lawyerName = clip(updates.lawyerName, 120);
-  if (updates.title !== undefined) clean.title = clip(updates.title, 40);
-  if (updates.officeName !== undefined) clean.officeName = clip(updates.officeName, 120);
-  if (updates.defaultCity !== undefined) clean.defaultCity = clip(updates.defaultCity, 100);
-  if (updates.defaultCurrency !== undefined)
-    clean.defaultCurrency = pickCurrency(updates.defaultCurrency);
-  if (updates.lockEnabled !== undefined) clean.lockEnabled = Boolean(updates.lockEnabled);
-  if (updates.lockSalt !== undefined) clean.lockSalt = clip(updates.lockSalt, 128);
-  if (updates.lockHash !== undefined) clean.lockHash = clip(updates.lockHash, 256);
-  if (updates.seededDemo !== undefined) clean.seededDemo = Boolean(updates.seededDemo);
+  if (safeUpdates.lawyerName !== undefined) clean.lawyerName = clip(safeUpdates.lawyerName, 120);
+  if (safeUpdates.title !== undefined) clean.title = clip(safeUpdates.title, 40);
+  if (safeUpdates.officeName !== undefined) clean.officeName = clip(safeUpdates.officeName, 120);
+  if (safeUpdates.defaultCity !== undefined) clean.defaultCity = clip(safeUpdates.defaultCity, 100);
+  if (safeUpdates.defaultCurrency !== undefined)
+    clean.defaultCurrency = pickCurrency(safeUpdates.defaultCurrency);
+  if (safeUpdates.seededDemo !== undefined) clean.seededDemo = Boolean(safeUpdates.seededDemo);
 
   try {
     await updateDoc(ref, clean);

@@ -4,7 +4,6 @@ import { hasBiometricCredential, verifyBiometricUnlock } from '../../lib/biometr
 import { verifyPersonalPassword } from '../../lib/crypto';
 import {
   approvePairingRequest,
-  formatCodeWithSpace,
   getPairingRequest,
   ParsedLinkParams,
   PairingRequestRecord,
@@ -14,12 +13,19 @@ import { UserProfile } from '../../types';
 
 interface DeviceApproveScreenProps {
   uid: string;
+  userEmail?: string | null;
   profile: UserProfile | null;
   params: ParsedLinkParams;
   onDone: () => void;
 }
 
-export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceApproveScreenProps) {
+export function DeviceApproveScreen({
+  uid,
+  userEmail,
+  profile,
+  params,
+  onDone,
+}: DeviceApproveScreenProps) {
   const [record, setRecord] = useState<PairingRequestRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [validRequest, setValidRequest] = useState(false);
@@ -27,6 +33,7 @@ export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceAppr
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<'approved' | 'rejected' | null>(null);
   const [password, setPassword] = useState('');
+  const [typedCode, setTypedCode] = useState('');
 
   const bioEnrolled = hasBiometricCredential(uid);
   const lockEnabled = Boolean(profile?.lockEnabled && profile?.lockHash && profile?.lockSalt);
@@ -94,13 +101,16 @@ export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceAppr
         }
       }
 
-      const res = await approvePairingRequest(params.requestId, params.code || '');
+      const res = await approvePairingRequest(params.requestId, typedCode);
       if (!res.ok) {
         setError(res.error || 'No se pudo autorizar la computadora.');
         return;
       }
       setPassword('');
+      setTypedCode('');
       setResult('approved');
+    } catch {
+      setError('No se pudo completar la autorización. Verifica tu conexión e intenta de nuevo.');
     } finally {
       setWorking(false);
     }
@@ -198,18 +208,49 @@ export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceAppr
               Autorizar esta computadora
             </h1>
             <p className="text-sm leading-relaxed text-[#5A6779]">
-              Esta PC quedará vinculada a tu cuenta de forma permanente y sincronizada. Confirma
-              que el código coincide con el que ves en la pantalla de la computadora.
+              Se vinculará una computadora a tu cuenta de Mi Agenda Jurídica. La PC podrá ver y
+              editar tu agenda completa hasta que la desconectes.
             </p>
 
-            <div className="rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/60 p-4 text-center">
-              <p className="text-[11px] font-medium text-[#7B8797]">Código de verificación</p>
-              <p className="mt-1 font-mono text-3xl font-semibold tracking-widest text-[#10233F] tabular-nums">
-                {formatCodeWithSpace(record?.code || params.code)}
-              </p>
-              <p className="mt-1.5 text-xs font-medium text-[#2E3B4E]">
-                {record?.deviceHint || 'Computadora'}
-              </p>
+            <div className="rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/60 p-4">
+              <dl className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="font-medium text-[#7B8797]">Cuenta que autorizará</dt>
+                  <dd className="truncate font-semibold text-[#10233F]">
+                    {userEmail || profile?.lawyerName || 'Tu cuenta verificada'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="font-medium text-[#7B8797]">Dispositivo que solicita acceso</dt>
+                  <dd className="truncate font-semibold text-[#10233F]">
+                    {record?.deviceHint || 'Computadora'}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#92400E]">
+              <strong>Verifica antes de autorizar:</strong> escribe el código de 6 dígitos que
+              aparece en la pantalla de la computadora que estás vinculando. No autorices códigos
+              que no correspondan a esa PC.
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#2E3B4E]">
+                Código de seguridad de la PC
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={7}
+                value={typedCode}
+                onChange={(e) =>
+                  setTypedCode(e.target.value.replace(/[^\d]/g, '').slice(0, 6))
+                }
+                placeholder="000000"
+                className="mt-1 w-full rounded-lg border border-[#D8DFE8] px-3 py-2.5 text-center font-mono text-lg font-semibold tracking-[0.4em] text-[#10233F] focus:border-[#10233F] focus:outline-none"
+              />
             </div>
 
             {lockEnabled && !bioEnrolled && (
@@ -233,7 +274,7 @@ export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceAppr
               {bioEnrolled ? (
                 <button
                   type="button"
-                  disabled={working}
+                  disabled={working || typedCode.length !== 6}
                   onClick={() => void handleApprove(true)}
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-60"
                 >
@@ -243,7 +284,7 @@ export function DeviceApproveScreen({ uid, profile, params, onDone }: DeviceAppr
               ) : (
                 <button
                   type="button"
-                  disabled={working}
+                  disabled={working || typedCode.length !== 6}
                   onClick={() => void handleApprove(false)}
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-60"
                 >

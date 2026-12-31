@@ -74,10 +74,12 @@ service cloud.firestore {
     }
 
     function isValidLockState(data) {
-      return !data.lockEnabled || (
+      // lockEnabled may be absent: security fields now live in
+      // users/{uid}/security/main. Legacy docs may still carry them.
+      return (!('lockEnabled' in data) || !data.lockEnabled || (
         ('lockSalt' in data) && data.lockSalt is string && data.lockSalt.size() >= 16 && data.lockSalt.size() <= 128
         && ('lockHash' in data) && data.lockHash is string && data.lockHash.size() >= 64 && data.lockHash.size() <= 256
-      );
+      ));
     }
 
     function isValidCurrency(val) {
@@ -96,7 +98,7 @@ service cloud.firestore {
     // Validation blueprints
     // ------------------------------------------------------------------
     function isValidUserProfile(data, userId) {
-      return data.keys().hasAll(['ownerId', 'lawyerName', 'defaultCurrency', 'lockEnabled', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['ownerId', 'lawyerName', 'defaultCurrency', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'ownerId', 'lawyerName', 'title', 'officeName', 'defaultCity',
           'defaultCurrency', 'lockEnabled', 'lockSalt', 'lockHash',
@@ -323,6 +325,27 @@ service cloud.firestore {
       return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
     }
 
+    // Security settings (personal lock password hash/salt). Isolated in its
+    // own document so linked PCs can never read these secrets: only the
+    // verified owner may access users/{uid}/security/*.
+    function isValidSecurityProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'lockEnabled', 'lockSalt', 'lockHash', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'lockEnabled', 'lockSalt', 'lockHash', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.lockEnabled is bool
+        && data.lockSalt is string && data.lockSalt.size() <= 128
+        && data.lockHash is string && data.lockHash.size() <= 256
+        && (!data.lockEnabled
+            || (data.lockSalt.size() >= 16 && data.lockSalt.size() <= 128
+                && data.lockHash.size() >= 64 && data.lockHash.size() <= 256))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidTempSession(data, userId) {
       return data.keys().hasAll([
           'ownerId', 'code', 'challengeHash', 'status', 'durationMinutes',
@@ -392,18 +415,24 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if isValidId(requestId) && isSignedIn() && (
-        // Verified owner approves or rejects a pending, unexpired request
+        // Verified owner approves or rejects a pending, unexpired request.
+        // Approval MUST echo the 6-digit code stored in the request
+        // (confirmedCode == code): the approver proves they saw the code
+        // displayed on the PC screen, not just the QR contents. approvedBy
+        // is sealed to the approver's own uid and can never change later.
         (isVerified()
           && resource.data.status == 'pending'
           && resource.data.expiresAt is timestamp
           && resource.data.expiresAt > request.time
           && request.resource.data.status in ['approved', 'rejected']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'approvedBy', 'updatedAt'
+            'status', 'approvedBy', 'confirmedCode', 'updatedAt'
           ])
           && request.resource.data.updatedAt == request.time
           && (request.resource.data.status == 'rejected'
-              || request.resource.data.approvedBy == request.auth.uid))
+              || (request.resource.data.approvedBy == request.auth.uid
+                  && request.resource.data.confirmedCode is string
+                  && request.resource.data.confirmedCode == resource.data.code))
         ||
         // Requesting anonymous PC cancels or consumes its own request
         (isAnonymousSession()
@@ -656,6 +685,27 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId);
+      }
+
+      // ----------------------------------------------------------------
+      // Security settings: personal lock secrets. Read/write reserved to
+      // the verified owner — linked devices are denied by isVerifiedOwner.
+      // ----------------------------------------------------------------
+      match /security/{secId} {
+        allow get: if isValidId(userId) && isValidId(secId) && isVerifiedOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId) && isValidId(secId)
+          && isVerifiedOwner(userId)
+          && isValidSecurityProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(secId)
+          && isVerifiedOwner(userId)
+          && isValidSecurityProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
       }
 
       // ----------------------------------------------------------------
