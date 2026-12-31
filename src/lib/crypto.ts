@@ -62,6 +62,16 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// Unsalted SHA-256 used ONLY for the device-linking bind tag
+// (reqCredHash / linkBindHash): Firestore rules can verify equality but
+// cannot hash, so the PC and the approver must produce the identical
+// deterministic value. This is NOT the credential storage hash — that
+// remains salted PBKDF2-SHA256.
+export async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
 export async function hashPersonalPassword(
   password: string,
   existingSaltHex?: string,

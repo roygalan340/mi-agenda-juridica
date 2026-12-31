@@ -39,6 +39,7 @@ import {
   WorkspaceData,
 } from '../types';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { hashPersonalPassword, sha256Hex } from './crypto';
 import { generateSafeId, safeExternalUrl, todayISO } from './utils';
 
 const CURRENCY_SET = new Set<string>(CURRENCIES.map((c) => c.code));
@@ -252,6 +253,9 @@ interface SecurityProfileData {
   lockEnabled?: boolean;
   lockSalt?: string;
   lockHash?: string;
+  linkSalt?: string;
+  linkHash?: string;
+  linkBindHash?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -508,7 +512,14 @@ export async function ensureUserProfile(
 // by the verified owner (enforced by Firestore rules).
 export async function saveSecuritySettings(
   uid: string,
-  updates: { lockEnabled?: boolean; lockSalt?: string; lockHash?: string },
+  updates: {
+    lockEnabled?: boolean;
+    lockSalt?: string;
+    lockHash?: string;
+    linkSalt?: string;
+    linkHash?: string;
+    linkBindHash?: string;
+  },
 ): Promise<void> {
   const secRef = doc(db, ...SECURITY_DOC_PATH(uid));
   try {
@@ -522,12 +533,154 @@ export async function saveSecuritySettings(
         updates.lockSalt !== undefined ? clip(updates.lockSalt, 128) : prev.lockSalt || '',
       lockHash:
         updates.lockHash !== undefined ? clip(updates.lockHash, 256) : prev.lockHash || '',
+      linkSalt:
+        updates.linkSalt !== undefined ? clip(updates.linkSalt, 128) : prev.linkSalt || '',
+      linkHash:
+        updates.linkHash !== undefined ? clip(updates.linkHash, 256) : prev.linkHash || '',
+      linkBindHash:
+        updates.linkBindHash !== undefined
+          ? clip(updates.linkBindHash, 256)
+          : prev.linkBindHash || '',
       createdAt: prev.createdAt ?? serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/security/main`);
   }
+}
+
+// ------------------------------------------------------------------
+// Independent device-linking credential.
+// Stored ONLY inside users/{uid}/security/main (owner-read, rules-checked
+// internally during pairing approval). It is intentionally NOT the lock
+// password: a separate secret the owner configures for authorizing PCs.
+// ------------------------------------------------------------------
+const LINK_CREDENTIAL_MIN_LENGTH = 12;
+
+// Common/predictable passwords rejected for the linking credential. The
+// bind hash (SHA-256) is brute-forceable offline while a pairing request
+// is pending, so weak human-chosen credentials are the real attack
+// surface — keep this list focused on obvious cases.
+const LINK_CREDENTIAL_DENYLIST = new Set([
+  'password', 'password1', 'password12', 'password123', '123456789012',
+  '1234567890123', '12345678901234', '123456789012345', 'qwertyuiop12',
+  'qwerty123456', 'azertyuiop12', '1q2w3e4r5t6y', 'qazwsxedcrfvt',
+  'iloveyou123', 'letmein12345', 'welcome1234', 'admin123456',
+  'miagenda1234', 'agendajuridica', 'agendajurid123', 'juridica1234',
+  'abogado12345', 'despacho1234', 'clave1234567', 'clavevinculacion',
+  'vinculacion12', 'vincular1234', 'secreto12345', 'secreta12345',
+  'computadora1', 'computadora12', 'micomputadora', 'misession1234',
+  'hola12345678', 'buenosdias12', 'buenas tardes', 'feliznavidad',
+  'navidad2024', 'navidad2025', 'verano2024', 'verano2025', 'invierno2024',
+  'spring2024', 'summer2024', 'autumn2024', 'winter2024', 'enero2024',
+  'febrero2024', 'marzo2024', 'abril2024', 'mayo2024', 'junio2024',
+  'julio2024', 'agosto2024', 'septiembre', 'octubre2024', 'noviembre',
+  'diciembre2024', 'enero2025', 'febrero2025', 'marzo2025', 'abril2025',
+  'mayo2025', 'junio2025', 'julio2025', 'agosto2025', 'septiembre25',
+  'octubre2025', 'noviembre25', 'diciembre2025', '2024password',
+  '2025password', 'abc123456789', 'abcd12345678', 'aaaabbbbcccc',
+  'qwer12345678', 'asdf12345678', 'zxcv12345678', '1234abcd5678',
+  '112233445566', '102030405060', '111111111111', '222222222222',
+  '000000000000', '999999999999', '876543210987', '987654321098',
+]);
+
+function isPredictableLinkCredential(clean: string): boolean {
+  const lower = clean.toLowerCase();
+  if (LINK_CREDENTIAL_DENYLIST.has(lower)) return true;
+  // All digits, all same character, or simple keyboard/sequence walks.
+  if (/^\d+$/.test(clean)) return true;
+  if (/^(.)\1+$/.test(clean)) return true;
+  const sequences = ['0123456789', '1234567890', 'abcdefghijklmnopqrstuvwxyz'];
+  for (const seq of sequences) {
+    for (let i = 0; i + clean.length <= seq.length; i += 1) {
+      if (seq.slice(i, i + clean.length) === lower) return true;
+    }
+  }
+  return false;
+}
+
+export interface LinkCredentialMaterial {
+  salt: string;
+  // Raw 64-char lowercase hex PBKDF2 output (the 'v2$' prefix is stripped
+  // so Firestore rules can compare it with isValidSha256Hex).
+  hash: string;
+  // Unsalted SHA-256 of the credential: deterministic bind tag that the
+  // PC embeds in pairing requests (reqCredHash) so rules can prove the
+  // request was created with the same credential the approver owns.
+  bindHash: string;
+}
+
+function stripHashPrefix(hash: string): string {
+  return hash.startsWith('v2$') ? hash.slice(3) : hash;
+}
+
+// Reads the owner's own security doc. Returns null when no linking
+// credential is configured. Only callable by the verified owner — the
+// rules deny this read to linked devices and other accounts.
+export async function getLinkCredentialMaterial(
+  uid: string,
+): Promise<LinkCredentialMaterial | null> {
+  try {
+    const snap = await getDoc(doc(db, ...SECURITY_DOC_PATH(uid)));
+    if (!snap.exists()) return null;
+    const sec = snap.data() as SecurityProfileData;
+    const salt = sec.linkSalt || '';
+    const hash = sec.linkHash || '';
+    const bindHash = sec.linkBindHash || '';
+    if (!salt || !hash || !bindHash) return null;
+    return { salt, hash, bindHash };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${uid}/security/main`);
+  }
+}
+
+// Sets or clears the independent linking credential. Pass null/empty to
+// remove it (device linking then becomes impossible until reconfigured).
+export async function setLinkCredential(
+  uid: string,
+  credential: string | null,
+): Promise<void> {
+  const clean = (credential || '').trim();
+  if (!clean) {
+    await saveSecuritySettings(uid, { linkSalt: '', linkHash: '', linkBindHash: '' });
+    return;
+  }
+  if (clean.length < LINK_CREDENTIAL_MIN_LENGTH) {
+    throw new Error(`La clave de vinculación debe tener al menos ${LINK_CREDENTIAL_MIN_LENGTH} caracteres.`);
+  }
+  if (isPredictableLinkCredential(clean)) {
+    throw new Error('Esa clave es demasiado común o predecible. Elige una combinación menos obvia.');
+  }
+  const { salt, hash } = await hashPersonalPassword(clean);
+  const bindHash = await sha256Hex(clean);
+  await saveSecuritySettings(uid, {
+    linkSalt: salt,
+    linkHash: stripHashPrefix(hash),
+    linkBindHash: bindHash,
+  });
+}
+
+// Computes the value the phone submits as confirmedLinkHash for a pairing
+// approval/rejection. Returns null when the credential does not match the
+// stored material (client-side pre-check; rules re-verify server-side).
+export async function computeLinkCredentialHash(
+  uid: string,
+  credential: string,
+): Promise<string | null> {
+  const material = await getLinkCredentialMaterial(uid);
+  if (!material) return null;
+  const { hash } = await hashPersonalPassword(credential.trim(), material.salt);
+  const candidate = stripHashPrefix(hash);
+  return candidate === material.hash ? candidate : null;
+}
+
+// Deterministic bind tag (unsalted SHA-256) computed identically by the
+// PC when creating a pairing request (reqCredHash) and by the approver
+// when confirming (confirmedBindHash). Rules verify the three-way
+// equality against users/{uid}/security/main.linkBindHash — this is what
+// cryptographically binds a pairing request to the credential owner.
+export async function computeLinkBindHash(credential: string): Promise<string> {
+  return sha256Hex(credential.trim());
 }
 
 export async function updateUserProfile(

@@ -7,6 +7,7 @@ import {
   signOut,
   User,
 } from 'firebase/auth';
+import { MonitorSmartphone } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { DeskLockScreen } from './components/auth/DeskLockScreen';
 import { DeviceApproveScreen } from './components/auth/DeviceApproveScreen';
@@ -48,11 +49,13 @@ import {
 import {
   clearLinkParamsFromUrl,
   clearLinkedDeviceMeta,
+  getDeviceHint,
   getLinkedDevice,
   getLinkedDeviceMeta,
   LinkedDeviceMeta,
   parseLinkParamsFromUrl,
   ParsedLinkParams,
+  selfUnlinkDevice,
   subscribeLinkedDevice,
   touchLinkedDevice,
 } from './lib/linkedDevices';
@@ -106,6 +109,9 @@ function AgendaApp() {
   const [linkSession, setLinkSession] = useState<LinkedDeviceMeta | null>(() =>
     getLinkedDeviceMeta(),
   );
+  // One-time post-link identity confirmation on the PC: shows WHICH account
+  // was linked so a hijacked pairing is detected immediately.
+  const [linkConfirmOwner, setLinkConfirmOwner] = useState<string | null>(null);
 
   // Zero-Google-login encrypted read-only Meeting Pass state
   const [passModeOpen, setPassModeOpen] = useState(false);
@@ -554,12 +560,83 @@ function AgendaApp() {
       <LinkDeviceWaitScreen
         onLinked={(meta) => {
           setAwaitingLinkDevice(false);
+          setLinkConfirmOwner(meta.ownerUid);
           void enterLinkedWorkspace(meta);
         }}
         onCancelSignOut={() => {
           void handleSignOut();
         }}
       />
+    );
+  }
+
+  // Post-link identity confirmation (shown once per fresh link): the PC
+  // displays the OWNER ACCOUNT identity so the user can detect a wrong
+  // account before trusting the agenda. "Desvincular" deletes this PC's
+  // own linkedDevices doc server-side and returns to the QR screen.
+  if (linkConfirmOwner && linkSession && workspace.profile) {
+    const ownerName =
+      workspace.profile.lawyerName || workspace.profile.officeName || 'Tu cuenta';
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#10233F] p-4 sm:p-6">
+        <div className="w-full max-w-md rounded-xl border border-white/10 bg-white p-7 shadow-2xl">
+          <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-[#E4D5B5] bg-[#FBF8F1] text-[#8D6E2E]">
+            <MonitorSmartphone className="h-5 w-5" />
+          </div>
+          <h1 className="mt-4 font-editorial text-2xl font-semibold text-[#10233F]">
+            Computadora vinculada
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#5A6779]">
+            Esta PC quedó conectada a la siguiente cuenta. Verifica que sea la tuya antes de
+            continuar:
+          </p>
+          <dl className="mt-4 space-y-2 rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/60 p-4 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <dt className="font-medium text-[#7B8797]">Cuenta propietaria</dt>
+              <dd className="truncate font-semibold text-[#10233F]">{ownerName}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="font-medium text-[#7B8797]">Este dispositivo</dt>
+              <dd className="truncate font-semibold text-[#10233F]">{getDeviceHint()}</dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="font-medium text-[#7B8797]">Estado</dt>
+              <dd className="font-semibold text-[#15803D]">Vinculada y activa</dd>
+            </div>
+          </dl>
+          <p className="mt-3 text-[11px] leading-relaxed text-[#7B8797]">
+            Si la cuenta mostrada NO es la tuya, desvincula esta PC de inmediato: no se guardará
+            ningún dato en la cuenta equivocada.
+          </p>
+          <div className="mt-5 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setLinkConfirmOwner(null)}
+              className="w-full rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358]"
+            >
+              Es mi cuenta · Entrar a mi agenda
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const owner = linkConfirmOwner;
+                setLinkConfirmOwner(null);
+                setAwaitingLinkDevice(true);
+                void selfUnlinkDevice(owner)
+                  .catch(() => undefined)
+                  .finally(() => {
+                    setLinkSession(null);
+                    setWorkspace(EMPTY_WORKSPACE);
+                    setDeskUnlocked(false);
+                  });
+              }}
+              className="w-full rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2]"
+            >
+              No es mi cuenta · Desvincular esta PC
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 

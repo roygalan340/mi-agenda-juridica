@@ -325,6 +325,14 @@ service cloud.firestore {
       return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
     }
 
+    // Independent device-linking credential: PBKDF2 hash (no 'v2$' prefix)
+    // stored ONLY inside users/{uid}/security/main, which verified users
+    // can read but linked devices never can. Pairing requests carry no
+    // approvable material at all.
+    function isValidLinkHash(val) {
+      return isValidSha256Hex(val);
+    }
+
     // Security settings (personal lock password hash/salt). Isolated in its
     // own document so linked PCs can never read these secrets: only the
     // verified owner may access users/{uid}/security/*.
@@ -333,7 +341,8 @@ service cloud.firestore {
           'ownerId', 'lockEnabled', 'lockSalt', 'lockHash', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'lockEnabled', 'lockSalt', 'lockHash', 'createdAt', 'updatedAt'
+          'ownerId', 'lockEnabled', 'lockSalt', 'lockHash',
+          'linkSalt', 'linkHash', 'linkBindHash', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId
         && data.lockEnabled is bool
@@ -342,6 +351,21 @@ service cloud.firestore {
         && (!data.lockEnabled
             || (data.lockSalt.size() >= 16 && data.lockSalt.size() <= 128
                 && data.lockHash.size() >= 64 && data.lockHash.size() <= 256))
+        // Optional independent linking credential: salt+hash pair, both
+        // present or both absent. Never exposed to linked devices.
+        && (('linkSalt' in data) == ('linkHash' in data))
+        && (!('linkSalt' in data)
+            || data.linkSalt == ''
+            || (data.linkSalt is string && data.linkSalt.size() >= 16 && data.linkSalt.size() <= 128))
+        && (!('linkHash' in data)
+            || data.linkHash == ''
+            || isValidLinkHash(data.linkHash))
+        // linkBindHash is the deterministic (unsalted SHA-256) bind tag
+        // paired with linkHash: always present together, '' when unset.
+        && (('linkBindHash' in data) == ('linkHash' in data))
+        && (!('linkBindHash' in data)
+            || data.linkBindHash == ''
+            || isValidLinkHash(data.linkBindHash))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -401,19 +425,25 @@ service cloud.firestore {
         && (request.auth.uid == resource.data.requestUid
             || (isVerified() && resource.data.status == 'pending'));
       allow list: if false;
+      // The request document stores no directly-approvable material: no
+      // code, no credential hash. reqCredHash is only a bind tag compared
+      // against the approver's PRIVATE linkBindHash inside
+      // users/{uid}/security/main — unreadable by any client but the
+      // verified owner, so it can never be copied into an approval.
       allow create: if isValidId(requestId)
         && isAnonymousSession()
         && request.resource.data.keys().hasAll([
-          'requestUid', 'deviceHint', 'codeHash', 'status', 'expiresAt', 'createdAt', 'updatedAt'
+          'requestUid', 'deviceHint', 'reqCredHash', 'status', 'expiresAt', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.keys().hasOnly([
-          'requestUid', 'deviceHint', 'codeHash', 'status', 'expiresAt', 'approvedBy', 'confirmedCodeHash', 'createdAt', 'updatedAt'
+          'requestUid', 'deviceHint', 'reqCredHash', 'status', 'expiresAt', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.requestUid == request.auth.uid
         && request.resource.data.status == 'pending'
-        // Only the SHA-256 of the 6-digit code is stored: the raw code
-        // exists solely on the PC screen and can never be read back.
-        && isValidSha256Hex(request.resource.data.codeHash)
+        // reqCredHash commits the PC to the linking credential BEFORE any
+        // approval: it is the unsalted SHA-256 bind tag that rules compare
+        // against the approver's security/main.linkBindHash.
+        && isValidSha256Hex(request.resource.data.reqCredHash)
         && isOptString(request.resource.data, 'deviceHint', 120)
         && request.resource.data.expiresAt is timestamp
         && request.resource.data.expiresAt > request.time
@@ -421,38 +451,64 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
       allow update: if isValidId(requestId) && isSignedIn() && (
         // Verified owner approves or rejects a pending, unexpired request.
-        // Approval MUST echo the SHA-256 of the 6-digit code shown on the
-        // PC screen (confirmedCodeHash == codeHash): the approver proves
-        // they physically saw that screen. The raw code is never stored,
-        // so reading the request doc cannot reveal it. approvedBy is
-        // sealed to the approver's own uid and can never change later.
+        // BOTH actions require confirmedLinkHash == the link credential
+        // hash stored in the approver's own security/main doc. Rules read
+        // that doc internally via get() — clients (including linked PCs
+        // and other verified users) can never read it, so the hash cannot
+        // be copied. The approver must know the independent linking
+        // credential configured on their account. approvedBy is sealed to
+        // the approver's own uid and can never change later.
         (isVerified()
           && resource.data.status == 'pending'
           && resource.data.expiresAt is timestamp
           && resource.data.expiresAt > request.time
           && request.resource.data.status in ['approved', 'rejected']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'approvedBy', 'confirmedCodeHash', 'updatedAt'
+            'status', 'approvedBy', 'confirmedLinkHash', 'confirmedBindHash', 'reqCredHash', 'updatedAt'
           ])
           && request.resource.data.updatedAt == request.time
+          // reqCredHash is stripped on BOTH approve and reject: rejected
+          // requests are never consumed, so leaving it would expose the
+          // bind tag to offline brute force indefinitely.
+          && !('reqCredHash' in request.resource.data)
+          && isValidLinkHash(request.resource.data.confirmedLinkHash)
+          && request.resource.data.confirmedLinkHash ==
+            get(/databases/$(database)/documents/users/$(request.auth.uid)/security/main).data.linkHash
           && (request.resource.data.status == 'rejected'
               || (request.resource.data.approvedBy == request.auth.uid
-                  && isValidSha256Hex(request.resource.data.confirmedCodeHash)
-                  && request.resource.data.confirmedCodeHash == resource.data.codeHash)))
+                  // Three-way bind: the approver's bind tag must match BOTH
+                  // their stored linkBindHash AND the reqCredHash committed
+                  // by the PC at creation. This blocks approving another
+                  // account's PC request (J5) unless credentials collide.
+                  && isValidSha256Hex(request.resource.data.confirmedBindHash)
+                  && request.resource.data.confirmedBindHash ==
+                    get(/databases/$(database)/documents/users/$(request.auth.uid)/security/main).data.linkBindHash
+                  && request.resource.data.confirmedBindHash == resource.data.reqCredHash)))
         ||
-        // Requesting anonymous PC cancels or consumes its own request
+        // Requesting anonymous PC cancels or consumes its own request.
+        // On consume the PC must also strip confirmedLinkHash: the value
+        // is a credential-equivalent and must not persist in a document
+        // the PC can read forever.
         (isAnonymousSession()
           && request.auth.uid == resource.data.requestUid
           && resource.data.status in ['pending', 'approved']
           && request.resource.data.status in ['cancelled', 'consumed']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'updatedAt'
+            'status', 'updatedAt', 'confirmedLinkHash', 'confirmedBindHash', 'reqCredHash'
           ])
+          && !('confirmedLinkHash' in request.resource.data)
+          && !('confirmedBindHash' in request.resource.data)
+          && !('reqCredHash' in request.resource.data)
           && request.resource.data.updatedAt == request.time)
       );
+      // The PC may delete its own pending request (cancel) or its own
+      // rejected request — the latter removes the persisted
+      // confirmedLinkHash credential-equivalent from the terminal doc.
+      // Approved/consumed requests are protected so finalizeDeviceLink
+      // can never be sabotaged by deleting them mid-flight.
       allow delete: if isValidId(requestId) && isAnonymousSession()
         && request.auth.uid == resource.data.requestUid
-        && resource.data.status == 'pending';
+        && resource.data.status in ['pending', 'rejected'];
     }
 
     // ------------------------------------------------------------------
@@ -841,7 +897,11 @@ service cloud.firestore {
             ])
             && pairingApprovedFor(incoming().pairingId, userId))
         );
-        allow delete: if isValidId(userId) && isValidId(deviceId) && isVerifiedOwner(userId);
+        // The PC may delete only its OWN device doc (self-unlink from the
+        // PC side); the owner may delete any of theirs.
+        allow delete: if isValidId(userId) && isValidId(deviceId)
+          && (isVerifiedOwner(userId)
+              || (isAnonymousSession() && request.auth.uid == deviceId));
       }
     }
   }

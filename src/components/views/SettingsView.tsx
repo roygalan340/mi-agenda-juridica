@@ -1,4 +1,4 @@
-import { Download, Fingerprint, Globe, ImagePlus, Lock, LogOut, RefreshCw, Smartphone, Trash2, Upload } from 'lucide-react';
+import { Download, Fingerprint, Globe, ImagePlus, KeyRound, Lock, LogOut, RefreshCw, Smartphone, Trash2, Upload } from 'lucide-react';
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   loadLoginImageBlob,
@@ -23,7 +23,9 @@ import { hashPersonalPassword, verifyPersonalPassword } from '../../lib/crypto';
 import {
   BackupEnvelope,
   buildBackupEnvelope,
+  getLinkCredentialMaterial,
   restoreBackupToFirestore,
+  setLinkCredential,
   updateUserProfile,
 } from '../../lib/firestoreService';
 import {
@@ -92,6 +94,12 @@ export function SettingsView({
   const [manualLink, setManualLink] = useState('');
   const [publicUrlInput, setPublicUrlInput] = useState(() => getPreferredPublicUrl());
 
+  // Independent device-linking credential (owner phone only)
+  const [linkCredentialSet, setLinkCredentialSet] = useState(false);
+  const [linkCredentialInput, setLinkCredentialInput] = useState('');
+  const [linkCredentialConfirm, setLinkCredentialConfirm] = useState('');
+  const [savingLinkCredential, setSavingLinkCredential] = useState(false);
+
   // Editable login screen image preview
   const [loginImgPrefs, setLoginImgPrefs] = useState<LoginImagePrefs>(() => readLoginImagePrefs());
   const [loginImgLocalUrl, setLoginImgLocalUrl] = useState<string | null>(null);
@@ -154,6 +162,9 @@ export function SettingsView({
     setBioEnrolled(hasBiometricCredential(uid));
     setPreferredMethod(getPreferredUnlockMethod(uid));
     void loadLinkedDevices();
+    if (!isLinkedDevice) {
+      void getLinkCredentialMaterial(uid).then((m) => setLinkCredentialSet(Boolean(m)));
+    }
     return () => {
       active = false;
     };
@@ -270,6 +281,48 @@ export function SettingsView({
       );
     } finally {
       setSavingLock(false);
+    }
+  };
+
+  const handleSaveLinkCredential = async (e: FormEvent) => {
+    e.preventDefault();
+    if (linkCredentialInput.trim().length < 12) {
+      onNotify('La clave de vinculación debe tener al menos 12 caracteres.', 'error');
+      return;
+    }
+    if (linkCredentialInput !== linkCredentialConfirm) {
+      onNotify('Las claves de vinculación no coinciden.', 'error');
+      return;
+    }
+    setSavingLinkCredential(true);
+    try {
+      await setLinkCredential(uid, linkCredentialInput);
+      setLinkCredentialSet(true);
+      setLinkCredentialInput('');
+      setLinkCredentialConfirm('');
+      onNotify('Clave de vinculación guardada. Solo se usa para autorizar nuevas computadoras.');
+    } catch {
+      onNotify(
+        isLinkedDevice
+          ? 'Los dispositivos vinculados no pueden cambiar la seguridad de la cuenta.'
+          : 'No se pudo guardar la clave de vinculación.',
+        'error',
+      );
+    } finally {
+      setSavingLinkCredential(false);
+    }
+  };
+
+  const handleRemoveLinkCredential = async () => {
+    setSavingLinkCredential(true);
+    try {
+      await setLinkCredential(uid, null);
+      setLinkCredentialSet(false);
+      onNotify('Clave de vinculación eliminada. No podrás vincular nuevas computadoras hasta configurarla de nuevo.');
+    } catch {
+      onNotify('No se pudo eliminar la clave de vinculación.', 'error');
+    } finally {
+      setSavingLinkCredential(false);
     }
   };
 
@@ -755,6 +808,77 @@ export function SettingsView({
           )}
         </div>
       </section>
+
+      {/* Independent device-linking credential (owner phone only) */}
+      {!isLinkedDevice && (
+        <section className="rounded-xl border border-[#E2E7EE] bg-white p-6">
+          <div className="flex items-center gap-3">
+            <KeyRound className="h-5 w-5 text-[#8D6E2E]" />
+            <div>
+              <h2 className="font-editorial text-2xl font-semibold text-[#10233F]">
+                Clave de vinculación
+              </h2>
+              <p className="text-xs text-[#5A6779]">
+                {linkCredentialSet
+                  ? 'Activa: se exige para autorizar cualquier computadora nueva desde este celular.'
+                  : 'Necesaria para autorizar computadoras. Es independiente de tu contraseña personal de bloqueo: elige una clave distinta y memorable.'}
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveLinkCredential} className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-[#2E3B4E]">
+                {linkCredentialSet ? 'Nueva clave de vinculación' : 'Clave de vinculación'}
+              </label>
+              <input
+                type="password"
+                value={linkCredentialInput}
+                onChange={(e) => setLinkCredentialInput(e.target.value)}
+                placeholder="Mínimo 12 caracteres"
+                autoComplete="new-password"
+                className="mt-1 w-full rounded-lg border border-[#D8DFE8] px-3 py-2 text-sm focus:border-[#10233F] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#2E3B4E]">Confirmar clave</label>
+              <input
+                type="password"
+                value={linkCredentialConfirm}
+                onChange={(e) => setLinkCredentialConfirm(e.target.value)}
+                placeholder="Repite la clave"
+                autoComplete="new-password"
+                className="mt-1 w-full rounded-lg border border-[#D8DFE8] px-3 py-2 text-sm focus:border-[#10233F] focus:outline-none"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+              <button
+                type="submit"
+                disabled={savingLinkCredential}
+                className="rounded-lg bg-[#10233F] px-5 py-2 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-50"
+              >
+                {linkCredentialSet ? 'Cambiar clave de vinculación' : 'Guardar clave de vinculación'}
+              </button>
+              {linkCredentialSet && (
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveLinkCredential()}
+                  disabled={savingLinkCredential}
+                  className="rounded-lg border border-[#D8DFE8] px-4 py-2 text-sm font-medium text-[#5A6779] hover:bg-[#F3F5F9] hover:text-[#B91C1C]"
+                >
+                  Eliminar clave
+                </button>
+              )}
+            </div>
+          </form>
+          <p className="mt-3 text-[11px] leading-relaxed text-[#7B8797]">
+            Esta clave nunca se guarda en la computadora ni viaja por el QR: solo tu celular la usa
+            para demostrar que eres el propietario al autorizar un dispositivo. Si la eliminas, las
+            computadoras ya vinculadas siguen funcionando, pero no podrás vincular nuevas hasta
+            configurarla otra vez.
+          </p>
+        </section>
+      )}
 
       {/* Linked devices (PC <-> phone) & pages.dev deployment */}
       <section className="rounded-xl border border-[#E2E7EE] bg-white p-6">

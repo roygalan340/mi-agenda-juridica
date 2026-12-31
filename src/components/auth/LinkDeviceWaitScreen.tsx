@@ -1,11 +1,11 @@
-import { Check, Copy, Laptop, LogOut, MonitorSmartphone, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Check, Copy, KeyRound, Laptop, LogOut, MonitorSmartphone, RefreshCw, ShieldCheck } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useCallback, useEffect, useState } from 'react';
 import {
   buildLinkUrl,
   createPairingRequest,
+  deleteOwnPairingRequest,
   finalizeDeviceLink,
-  formatCodeWithSpace,
   getDeviceHint,
   LinkedDeviceMeta,
   subscribePairingRequest,
@@ -18,7 +18,6 @@ interface LinkDeviceWaitScreenProps {
 
 export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWaitScreenProps) {
   const [requestId, setRequestId] = useState('');
-  const [code, setCode] = useState('');
   const [deviceHint, setDeviceHint] = useState(getDeviceHint());
   const [expiresAtMs, setExpiresAtMs] = useState(0);
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -28,6 +27,10 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
   const [finalizing, setFinalizing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  // The linking credential is held ONLY in React state (memory) for the
+  // duration of this screen — never localStorage, IndexedDB or disk.
+  const [linkCredential, setLinkCredential] = useState('');
+  const [credentialReady, setCredentialReady] = useState(false);
 
   const createFreshRequest = useCallback(async () => {
     setGenerating(true);
@@ -35,9 +38,8 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
     setStatusMessage('');
     setQrDataUrl('');
     setRequestId('');
-    setCode('');
     try {
-      const next = await createPairingRequest();
+      const next = await createPairingRequest(linkCredential);
       const url = buildLinkUrl(next.requestId);
       const dataUrl = await QRCode.toDataURL(url, {
         width: 240,
@@ -49,7 +51,6 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
         errorCorrectionLevel: 'M',
       });
       setRequestId(next.requestId);
-      setCode(next.code);
       setDeviceHint(next.deviceHint);
       setExpiresAtMs(next.expiresAtMs);
       setQrDataUrl(dataUrl);
@@ -59,11 +60,16 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
     } finally {
       setGenerating(false);
     }
-  }, []);
+  }, [linkCredential]);
 
-  useEffect(() => {
+  const handleStartLinking = () => {
+    if (!linkCredential.trim()) {
+      setStatusMessage('Escribe tu clave de vinculación para generar el código QR.');
+      return;
+    }
+    setCredentialReady(true);
     void createFreshRequest();
-  }, [createFreshRequest]);
+  };
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -84,6 +90,10 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
         if (record.status === 'rejected') {
           setBlocked(true);
           setStatusMessage('La vinculación fue rechazada desde tu celular.');
+          // Atomically remove the rejected doc: it still holds the
+          // approver's confirmedLinkHash, a credential-equivalent that
+          // should not stay readable by this PC.
+          void deleteOwnPairingRequest(requestId).catch(() => undefined);
           return;
         }
         if (record.status === 'cancelled' || record.status === 'consumed') {
@@ -115,7 +125,7 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
   const expired = Boolean(expiresAtMs && remainingSeconds === 0);
 
   const handleCopyLink = async () => {
-    if (!requestId || !code) return;
+    if (!requestId) return;
     try {
       await navigator.clipboard.writeText(buildLinkUrl(requestId));
       setCopied(true);
@@ -143,14 +153,59 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
         </div>
 
         <p className="mt-3 text-sm leading-relaxed text-[#5A6779]">
-          Escanea este código QR con la cámara de tu celular y autoriza el acceso desde{' '}
+          Escribe tu <strong>clave de vinculación</strong> (la misma que configuraste en tu celular
+          en Ajustes → Seguridad), genera el código QR y escanéalo con la cámara de tu celular para
+          autorizar el acceso desde{' '}
           <strong>Mi Agenda Jurídica → Configuración → Dispositivos vinculados</strong>. Una vez
           autorizada, esta PC mostrará tu agenda completa y quedará vinculada de forma permanente.
         </p>
 
+        {/* Linking credential: memory-only, required to create the request */}
+        <div className="mt-4 rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/60 p-4">
+          <label className="block text-xs font-medium text-[#2E3B4E]">
+            Clave de vinculación de tu cuenta
+          </label>
+          <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
+            <input
+              type="password"
+              autoComplete="off"
+              value={linkCredential}
+              onChange={(e) => setLinkCredential(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && credentialReady) void createFreshRequest();
+              }}
+              placeholder="Tu clave de vinculación"
+              disabled={generating || finalizing || (credentialReady && Boolean(requestId) && !expired && !blocked)}
+              className="w-full rounded-lg border border-[#D8DFE8] px-3 py-2.5 text-sm focus:border-[#10233F] focus:outline-none disabled:bg-[#F3F5F9]"
+            />
+            {!credentialReady || expired || blocked ? (
+              <button
+                type="button"
+                disabled={generating || finalizing || !linkCredential.trim()}
+                onClick={handleStartLinking}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-50"
+              >
+                <KeyRound className="h-4 w-4" />
+                {generating ? 'Generando...' : 'Generar QR'}
+              </button>
+            ) : null}
+          </div>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-[#7B8797]">
+            La clave se usa solo para crear esta solicitud y no se guarda en esta computadora. Si te
+            equivocaste, la aprobación fallará en tu celular.
+          </p>
+        </div>
+
         {/* QR area */}
         <div className="mt-5 flex flex-col items-center rounded-xl border border-[#E2E7EE] bg-[#FBF8F1]/50 p-5">
-          {generating || finalizing ? (
+          {!credentialReady ? (
+            <div className="flex h-[200px] w-[200px] flex-col items-center justify-center rounded-lg border border-dashed border-[#D8DFE8] bg-white p-4 text-center">
+              <KeyRound className="h-6 w-6 text-[#B9C2CF]" />
+              <p className="mt-2 text-xs text-[#7B8797]">
+                Ingresa tu clave de vinculación para generar el código QR.
+              </p>
+            </div>
+          ) : generating || finalizing ? (
             <div className="flex h-[200px] w-[200px] items-center justify-center rounded-lg border border-[#E2E7EE] bg-white text-xs text-[#7B8797]">
               {finalizing ? 'Finalizando vinculación...' : 'Generando código seguro...'}
             </div>
@@ -176,16 +231,10 @@ export function LinkDeviceWaitScreen({ onLinked, onCancelSignOut }: LinkDeviceWa
             </div>
           )}
 
-          {code && !blocked && (
+          {!blocked && (
             <div className="mt-4 text-center">
-              <p className="text-[11px] font-medium text-[#7B8797]">
-                Código de verificación para confirmar en tu celular
-              </p>
-              <p className="mt-0.5 font-mono text-2xl font-semibold tracking-widest text-[#10233F] tabular-nums">
-                {formatCodeWithSpace(code)}
-              </p>
               {!expired && (
-                <p className="mt-1 text-xs text-[#5A6779]">
+                <p className="text-xs text-[#5A6779]">
                   Vence en{' '}
                   <span className="font-mono font-medium tabular-nums">
                     {Math.floor(remainingSeconds / 60)}:

@@ -2,10 +2,10 @@ import { CheckCircle2, Fingerprint, Lock, MonitorSmartphone, ShieldAlert, XCircl
 import { useEffect, useState } from 'react';
 import { hasBiometricCredential, verifyBiometricUnlock } from '../../lib/biometrics';
 import { verifyPersonalPassword } from '../../lib/crypto';
+import { computeLinkBindHash, computeLinkCredentialHash } from '../../lib/firestoreService';
 import {
   approvePairingRequest,
   getPairingRequest,
-  hashPairingCode,
   ParsedLinkParams,
   PairingRequestRecord,
   rejectPairingRequest,
@@ -34,7 +34,7 @@ export function DeviceApproveScreen({
   const [working, setWorking] = useState(false);
   const [result, setResult] = useState<'approved' | 'rejected' | null>(null);
   const [password, setPassword] = useState('');
-  const [typedCode, setTypedCode] = useState('');
+  const [linkCredential, setLinkCredential] = useState('');
 
   const bioEnrolled = hasBiometricCredential(uid);
   const lockEnabled = Boolean(profile?.lockEnabled && profile?.lockHash && profile?.lockSalt);
@@ -61,13 +61,6 @@ export function DeviceApproveScreen({
           setError('El código QR ya venció. Genera uno nuevo en la PC.');
           return;
         }
-        if (params.code && fetched.codeHash) {
-          const linkCodeHash = await hashPairingCode(params.code);
-          if (linkCodeHash !== fetched.codeHash) {
-            if (active) setError('El código escaneado no coincide con el de la PC.');
-            return;
-          }
-        }
         setValidRequest(true);
       } catch {
         if (active) setError('No se pudo verificar la solicitud en la nube.');
@@ -79,7 +72,24 @@ export function DeviceApproveScreen({
     return () => {
       active = false;
     };
-  }, [params.requestId, params.code]);
+  }, [params.requestId]);
+
+  // Computes the confirmedLinkHash submitted to Firestore after checking
+  // the typed credential against the owner's own security doc locally.
+  const resolveLinkHash = async (): Promise<string | null> => {
+    if (!linkCredential.trim()) {
+      setError('Escribe tu clave de vinculación para autorizar.');
+      return null;
+    }
+    const hash = await computeLinkCredentialHash(uid, linkCredential);
+    if (!hash) {
+      setError(
+        'La clave de vinculación no coincide. Si no la recuerdas, configúrala en Ajustes → Seguridad.',
+      );
+      return null;
+    }
+    return hash;
+  };
 
   const handleApprove = async (useBiometric: boolean) => {
     setWorking(true);
@@ -105,13 +115,20 @@ export function DeviceApproveScreen({
         }
       }
 
-      const res = await approvePairingRequest(params.requestId, typedCode);
+      const linkHash = await resolveLinkHash();
+      if (!linkHash) return;
+      // Deterministic bind tag: must equal the reqCredHash the PC committed
+      // when creating this request — Firestore rules verify the three-way
+      // equality, so a mismatched credential can never approve this PC.
+      const bindHash = await computeLinkBindHash(linkCredential);
+
+      const res = await approvePairingRequest(params.requestId, linkHash, bindHash);
       if (!res.ok) {
         setError(res.error || 'No se pudo autorizar la computadora.');
         return;
       }
       setPassword('');
-      setTypedCode('');
+      setLinkCredential('');
       setResult('approved');
     } catch {
       setError('No se pudo completar la autorización. Verifica tu conexión e intenta de nuevo.');
@@ -124,7 +141,9 @@ export function DeviceApproveScreen({
     setWorking(true);
     setError('');
     try {
-      await rejectPairingRequest(params.requestId);
+      const linkHash = await resolveLinkHash();
+      if (!linkHash) return;
+      await rejectPairingRequest(params.requestId, linkHash);
       setResult('rejected');
     } catch {
       setError('No se pudo rechazar la solicitud.');
@@ -234,27 +253,27 @@ export function DeviceApproveScreen({
             </div>
 
             <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#92400E]">
-              <strong>Verifica antes de autorizar:</strong> escribe el código de 6 dígitos que
-              aparece en la pantalla de la computadora que estás vinculando. No autorices códigos
-              que no correspondan a esa PC.
+              <strong>Verifica antes de autorizar:</strong> autoriza únicamente si reconoces esta
+              computadora y estás en tu propio celular. Se pedirá tu clave de vinculación — nunca la
+              compartas ni la escribas en una PC que no sea la tuya.
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[#2E3B4E]">
-                Código de seguridad de la PC
+                Clave de vinculación de tu cuenta
               </label>
               <input
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={7}
-                value={typedCode}
-                onChange={(e) =>
-                  setTypedCode(e.target.value.replace(/[^\d]/g, '').slice(0, 6))
-                }
-                placeholder="000000"
-                className="mt-1 w-full rounded-lg border border-[#D8DFE8] px-3 py-2.5 text-center font-mono text-lg font-semibold tracking-[0.4em] text-[#10233F] focus:border-[#10233F] focus:outline-none"
+                type="password"
+                autoComplete="off"
+                value={linkCredential}
+                onChange={(e) => setLinkCredential(e.target.value)}
+                placeholder="Tu clave de vinculación"
+                className="mt-1 w-full rounded-lg border border-[#D8DFE8] px-3 py-2.5 text-sm focus:border-[#10233F] focus:outline-none"
               />
+              <p className="mt-1 text-[11px] text-[#7B8797]">
+                Es la clave independiente que configuraste en Ajustes → Seguridad para autorizar
+                computadoras. No es tu contraseña personal de bloqueo.
+              </p>
             </div>
 
             {lockEnabled && !bioEnrolled && (
@@ -278,7 +297,7 @@ export function DeviceApproveScreen({
               {bioEnrolled ? (
                 <button
                   type="button"
-                  disabled={working || typedCode.length !== 6}
+                  disabled={working || !linkCredential.trim()}
                   onClick={() => void handleApprove(true)}
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-60"
                 >
@@ -288,7 +307,7 @@ export function DeviceApproveScreen({
               ) : (
                 <button
                   type="button"
-                  disabled={working || typedCode.length !== 6}
+                  disabled={working || !linkCredential.trim()}
                   onClick={() => void handleApprove(false)}
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#10233F] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#1A3358] disabled:opacity-60"
                 >

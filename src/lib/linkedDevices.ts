@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -16,6 +17,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { sha256Hex } from './crypto';
 import { generateSafeId, safeExternalUrl } from './utils';
 
 // ------------------------------------------------------------------
@@ -34,12 +36,16 @@ export interface PairingRequestRecord {
   id: string;
   requestUid: string;
   deviceHint: string;
-  // Only the SHA-256 of the 6-digit code is stored. The raw code exists
-  // solely on the PC screen, so reading this doc can never reveal it.
-  codeHash?: string;
+  // Deterministic bind tag (SHA-256 of the linking credential typed on
+  // this PC). Committed at creation so rules can prove — via three-way
+  // equality — that the approver owns the same credential. Never a
+  // secret by itself: useless without the owner's verified session.
+  reqCredHash?: string;
   status: PairingStatus;
   expiresAt?: Timestamp;
   approvedBy?: string;
+  confirmedLinkHash?: string;
+  confirmedBindHash?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -57,7 +63,6 @@ export interface LinkedDeviceRecord {
 
 export interface ParsedLinkParams {
   requestId: string;
-  code: string;
 }
 
 export interface LinkedDeviceMeta {
@@ -92,26 +97,12 @@ export function getDeviceHint(): string {
   return `${browser} · ${os}`.slice(0, 120);
 }
 
-function generateSixDigitCode(): string {
-  const arr = crypto.getRandomValues(new Uint32Array(1));
-  return String(arr[0] % 1_000_000).padStart(6, '0');
-}
-
-// SHA-256 hex of the pairing code. Firestore only ever stores this hash,
-// so the raw 6-digit code cannot be recovered from the database.
-export async function hashPairingCode(code: string): Promise<string> {
-  const clean = code.replace(/\D/g, '').slice(0, 6);
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(clean));
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-export function formatCodeWithSpace(code: string): string {
-  const clean = code.replace(/\D/g, '').slice(0, 6);
-  if (clean.length <= 3) return clean;
-  return `${clean.slice(0, 3)} ${clean.slice(3)}`;
-}
+// The pairing document stores NO directly-approvable material: no code,
+// no credential hash. It does store reqCredHash — a deterministic
+// SHA-256 bind tag that only proves "the PC knew the same credential the
+// approver owns"; by itself it cannot approve anything, because rules
+// compare it against the approver's PRIVATE linkBindHash in
+// users/{uid}/security/main (readable only by that verified owner).
 
 // ------------------------------------------------------------------
 // Optional custom public web URL (used for QR links & meeting passes)
@@ -198,8 +189,9 @@ export function buildLinkUrl(requestId: string): string {
   const configured = getPreferredPublicUrl();
   const baseOrigin =
     configured || (typeof window !== 'undefined' ? window.location.origin : 'https://mi-agenda-juridica.pages.dev');
-  // The QR carries ONLY the request id. The 6-digit code exists solely on
-  // the PC screen: whoever wants to approve must physically read it there.
+  // The QR carries ONLY the request id. There is no code or secret in the
+  // link at all: approval requires the account's link credential, which
+  // lives exclusively inside users/{uid}/security/main.
   const params = new URLSearchParams({ vincular: '1', r: requestId });
   return `${baseOrigin}/?${params.toString()}`;
 }
@@ -218,10 +210,8 @@ export function parseLinkParamsFromString(input: string): ParsedLinkParams | nul
     const params = new URLSearchParams(search);
     if (params.get('vincular') !== '1') return null;
     const requestId = (params.get('r') || '').trim();
-    const code = (params.get('c') || '').trim();
     if (!/^[a-zA-Z0-9_-]{6,128}$/.test(requestId)) return null;
-    if (code && !/^\d{6}$/.test(code)) return null;
-    return { requestId, code };
+    return { requestId };
   } catch {
     return null;
   }
@@ -245,17 +235,23 @@ export function clearLinkParamsFromUrl(): void {
 // ------------------------------------------------------------------
 // Pairing requests (top-level collection, tightly locked by rules)
 // ------------------------------------------------------------------
-export async function createPairingRequest(): Promise<{
+// The PC must know the account's linking credential to create a request:
+// reqCredHash = SHA-256(credential) is committed into the pairing doc so
+// Firestore rules can verify the approver's credential produces the same
+// bind tag (three-way equality with security/main.linkBindHash). The
+// credential lives only in memory for the duration of this call — it is
+// never persisted on the PC.
+export async function createPairingRequest(linkCredential: string): Promise<{
   requestId: string;
-  code: string;
   deviceHint: string;
   expiresAtMs: number;
 }> {
   const currentUser = auth.currentUser;
   if (!currentUser) throw new Error('No hay sesión anónima activa.');
+  const credential = (linkCredential || '').trim();
+  if (!credential) throw new Error('Escribe tu clave de vinculación para generar el QR.');
+  const reqCredHash = await sha256Hex(credential);
   const requestId = generateSafeId('lnk');
-  const code = generateSixDigitCode();
-  const codeHash = await hashPairingCode(code);
   const deviceHint = getDeviceHint();
   const expiresAtMs = Date.now() + PAIRING_TTL_MS;
   const ref = doc(collection(db, 'pairingRequests'));
@@ -263,13 +259,13 @@ export async function createPairingRequest(): Promise<{
     await setDoc(ref, {
       requestUid: currentUser.uid,
       deviceHint,
-      codeHash,
+      reqCredHash,
       status: 'pending',
       expiresAt: Timestamp.fromMillis(expiresAtMs),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    return { requestId: ref.id, code, deviceHint, expiresAtMs };
+    return { requestId: ref.id, deviceHint, expiresAtMs };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'pairingRequests');
   }
@@ -303,16 +299,24 @@ export function subscribePairingRequest(
   );
 }
 
+const LINK_HASH_PATTERN = /^[a-f0-9]{64}$/;
+
 // Phone (verified owner) approves or rejects a pending request.
-// Approval requires the 6-digit code typed by the user from the PC screen:
-// it is stored as confirmedCode and Firestore rules verify it equals the
-// code generated for the request, proving the approver saw the real PC.
+// confirmedLinkHash must equal the link credential hash stored in the
+// approver's users/{uid}/security/main doc; confirmedBindHash (approval
+// only) must equal BOTH that doc's linkBindHash AND the request's
+// reqCredHash — the three-way equality that binds this specific pairing
+// request to the credential owner and blocks cross-account hijacking.
 export async function approvePairingRequest(
   requestId: string,
-  expectedCode: string,
+  confirmedLinkHash: string,
+  confirmedBindHash: string,
 ): Promise<{ ok: boolean; error?: string; ownerUid?: string }> {
   const currentUser = auth.currentUser;
   if (!currentUser) return { ok: false, error: 'Sesión no válida.' };
+  if (!LINK_HASH_PATTERN.test(confirmedLinkHash) || !LINK_HASH_PATTERN.test(confirmedBindHash)) {
+    return { ok: false, error: 'La clave de vinculación no es válida.' };
+  }
   const record = await getPairingRequest(requestId);
   if (!record) return { ok: false, error: 'La solicitud ya no existe o fue eliminada.' };
   if (record.status !== 'pending') {
@@ -322,22 +326,14 @@ export async function approvePairingRequest(
   if (expMs <= Date.now()) {
     return { ok: false, error: 'El código QR ya venció. Genera uno nuevo en la PC.' };
   }
-  const typedCode = expectedCode.replace(/\D/g, '');
-  if (!/^\d{6}$/.test(typedCode)) {
-    return { ok: false, error: 'Escribe el código de 6 dígitos que aparece en la pantalla de la PC.' };
-  }
-  // Client-side pre-check against the stored hash (the raw code is never
-  // in Firestore). Firestore rules re-verify confirmedCodeHash == codeHash.
-  const typedHash = await hashPairingCode(typedCode);
-  if (record.codeHash && record.codeHash !== typedHash) {
-    return { ok: false, error: 'El código no coincide con el de la PC. Verifica la pantalla.' };
-  }
   const ref = doc(db, 'pairingRequests', requestId);
   try {
     await updateDoc(ref, {
       status: 'approved',
       approvedBy: currentUser.uid,
-      confirmedCodeHash: typedHash,
+      confirmedLinkHash,
+      confirmedBindHash,
+      reqCredHash: deleteField(),
       updatedAt: serverTimestamp(),
     });
     return { ok: true, ownerUid: currentUser.uid };
@@ -346,22 +342,15 @@ export async function approvePairingRequest(
   }
 }
 
-export async function rejectPairingRequest(requestId: string): Promise<void> {
+export async function rejectPairingRequest(
+  requestId: string,
+  confirmedLinkHash: string,
+): Promise<void> {
   try {
     await updateDoc(doc(db, 'pairingRequests', requestId), {
       status: 'rejected',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `pairingRequests/${requestId}`);
-  }
-}
-
-// PC marks its own approved request as consumed (single use).
-export async function consumePairingRequest(requestId: string): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'pairingRequests', requestId), {
-      status: 'consumed',
+      confirmedLinkHash,
+      reqCredHash: deleteField(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -458,6 +447,9 @@ export async function finalizeDeviceLink(requestId: string): Promise<LinkedDevic
   }
   batch.update(doc(db, 'pairingRequests', requestId), {
     status: 'consumed',
+    confirmedLinkHash: deleteField(),
+    confirmedBindHash: deleteField(),
+    reqCredHash: deleteField(),
     updatedAt: serverTimestamp(),
   });
   await batch.commit();
@@ -465,6 +457,23 @@ export async function finalizeDeviceLink(requestId: string): Promise<LinkedDevic
   const meta: LinkedDeviceMeta = { ownerUid, deviceId };
   saveLinkedDeviceMeta(meta);
   return meta;
+}
+
+// PC deletes its own pending or rejected pairing request. For rejected
+// requests this atomically removes the persisted confirmedLinkHash — a
+// credential-equivalent that would otherwise stay readable forever.
+export async function deleteOwnPairingRequest(requestId: string): Promise<void> {
+  await deleteDoc(doc(db, 'pairingRequests', requestId));
+}
+
+// PC unlinks itself: deletes its own linkedDevices doc (allowed by rules
+// for the anonymous session whose uid matches deviceId) and forgets the
+// local meta. The owner's device list updates immediately.
+export async function selfUnlinkDevice(ownerUid: string): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('No hay sesión anónima activa.');
+  await deleteDoc(doc(db, 'users', ownerUid, 'linkedDevices', currentUser.uid));
+  clearLinkedDeviceMeta();
 }
 
 // Phone revokes a linked PC: the device loses Firestore access on its next request.
