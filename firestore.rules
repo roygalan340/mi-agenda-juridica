@@ -393,8 +393,13 @@ service cloud.firestore {
     // Created only by anonymous PC sessions; approved only by verified owners.
     // ------------------------------------------------------------------
     match /pairingRequests/{requestId} {
+      // The PC (requestUid) may always read its own request to watch the
+      // approval. Verified users may only read requests still 'pending' —
+      // once approved/rejected/consumed there is nothing left to inspect,
+      // which limits how much pairing metadata leaks to other accounts.
       allow get: if isValidId(requestId) && isSignedIn()
-        && (isVerified() || request.auth.uid == resource.data.requestUid);
+        && (request.auth.uid == resource.data.requestUid
+            || (isVerified() && resource.data.status == 'pending'));
       allow list: if false;
       allow create: if isValidId(requestId)
         && isAnonymousSession()
@@ -453,7 +458,10 @@ service cloud.firestore {
     // User-scoped collections (strict personal owner isolation)
     // ------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isVerifiedOwner(userId) || isLinkedDevice(userId));
+      // The profile document may still contain legacy lock fields until the
+      // owner's lazy migration runs, so linked devices must NEVER read it.
+      // They read the sanitized users/{uid}/publicProfile/main instead.
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
       allow list: if false;
       allow create: if isValidId(userId)
         && isVerifiedOwner(userId)
@@ -472,6 +480,51 @@ service cloud.firestore {
           'seededDemo', 'updatedAt'
         ]);
       allow delete: if false;
+
+      // ----------------------------------------------------------------
+      // Public profile: sanitized copy of the profile readable by the
+      // verified owner AND active linked devices. Its schema has NO lock
+      // or security fields, so secrets can never leak through it.
+      // ----------------------------------------------------------------
+      match /publicProfile/{docId} {
+        function isValidPublicProfile(data, userId) {
+          return data.keys().hasAll([
+              'ownerId', 'lawyerName', 'defaultCurrency', 'createdAt', 'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'ownerId', 'lawyerName', 'title', 'officeName', 'defaultCity',
+              'defaultCurrency', 'seededDemo', 'createdAt', 'updatedAt'
+            ])
+            && data.ownerId is string && data.ownerId == userId
+            && isReqString(data, 'lawyerName', 0, 120)
+            && isOptString(data, 'title', 40)
+            && isOptString(data, 'officeName', 120)
+            && isOptString(data, 'defaultCity', 100)
+            && data.defaultCurrency is string && isValidCurrency(data.defaultCurrency)
+            && (!('seededDemo' in data) || data.seededDemo is bool)
+            && data.createdAt is timestamp
+            && data.updatedAt is timestamp;
+        }
+
+        allow get: if isValidId(userId) && isValidId(docId) && isDataOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId) && isValidId(docId)
+          && isVerifiedOwner(userId)
+          && isValidPublicProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(docId)
+          && isVerifiedOwner(userId)
+          && isValidPublicProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'lawyerName', 'title', 'officeName', 'defaultCity',
+            'defaultCurrency', 'seededDemo', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
 
       match /clients/{clientId} {
         allow get: if isValidId(userId) && isValidId(clientId) && isDataOwner(userId);

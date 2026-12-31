@@ -270,6 +270,127 @@ function withSecurityFields(
 
 const EMPTY_SECURITY = { lockEnabled: false, lockSalt: '', lockHash: '' };
 
+// ------------------------------------------------------------------
+// Public profile mirror: users/{uid}/publicProfile/main
+// users/{uid} is owner-only in the rules (it may still contain legacy
+// lock fields), so linked devices read this sanitized doc whose schema
+// cannot hold security fields at all.
+// ------------------------------------------------------------------
+const PUBLIC_PROFILE_DOC_PATH = (uid: string) =>
+  ['users', uid, 'publicProfile', 'main'] as const;
+
+interface PublicProfileData {
+  ownerId?: string;
+  lawyerName?: string;
+  title?: string;
+  officeName?: string;
+  defaultCity?: string;
+  defaultCurrency?: string;
+  seededDemo?: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+function publicProfileToUserProfile(uid: string, data: PublicProfileData): UserProfile {
+  return {
+    ownerId: uid,
+    lawyerName: data.lawyerName || 'Abogado/a',
+    title: data.title || '',
+    officeName: data.officeName || '',
+    defaultCity: data.defaultCity || '',
+    defaultCurrency: (data.defaultCurrency as CurrencyCode) || 'USD',
+    lockEnabled: false,
+    lockSalt: '',
+    lockHash: '',
+    seededDemo: Boolean(data.seededDemo),
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+// Read path for linked devices and any non-owner session.
+async function getPublicProfile(uid: string): Promise<UserProfile> {
+  try {
+    const snap = await getDoc(doc(db, ...PUBLIC_PROFILE_DOC_PATH(uid)));
+    if (snap.exists()) {
+      return publicProfileToUserProfile(uid, snap.data() as PublicProfileData);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${uid}/publicProfile/main`);
+  }
+  return publicProfileToUserProfile(uid, {});
+}
+
+function desiredPublicProfile(uid: string, profile: UserProfile) {
+  return {
+    ownerId: uid,
+    lawyerName: clip(profile.lawyerName || 'Abogado/a', 120),
+    title: clip(profile.title || '', 40),
+    officeName: clip(profile.officeName || '', 120),
+    defaultCity: clip(profile.defaultCity || '', 100),
+    defaultCurrency: pickCurrency(profile.defaultCurrency),
+    seededDemo: Boolean(profile.seededDemo),
+  };
+}
+
+// Keeps the sanitized mirror in sync. Best-effort: never breaks owner flows.
+async function reconcilePublicProfile(uid: string, profile: UserProfile): Promise<void> {
+  try {
+    const pubRef = doc(db, ...PUBLIC_PROFILE_DOC_PATH(uid));
+    const snap = await getDoc(pubRef);
+    const prev = (snap.exists() ? snap.data() : {}) as PublicProfileData;
+    const desired = desiredPublicProfile(uid, profile);
+    const differs =
+      !snap.exists() ||
+      (prev.lawyerName || '') !== desired.lawyerName ||
+      (prev.title || '') !== desired.title ||
+      (prev.officeName || '') !== desired.officeName ||
+      (prev.defaultCity || '') !== desired.defaultCity ||
+      (prev.defaultCurrency || 'USD') !== desired.defaultCurrency ||
+      Boolean(prev.seededDemo) !== desired.seededDemo;
+    if (!differs) return;
+    await setDoc(pubRef, {
+      ...desired,
+      createdAt: prev.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Mirror sync is best-effort.
+  }
+}
+
+// Writes the sanitized mirror after a profile update. Best-effort.
+async function syncPublicProfileUpdates(
+  uid: string,
+  safeUpdates: Partial<Omit<UserProfile, 'ownerId' | 'createdAt' | 'updatedAt'>>,
+): Promise<void> {
+  try {
+    const pubRef = doc(db, ...PUBLIC_PROFILE_DOC_PATH(uid));
+    const snap = await getDoc(pubRef);
+    const prev = (snap.exists() ? snap.data() : {}) as PublicProfileData;
+    const pick = <T,>(next: T | undefined, old: T | undefined, fallback: T): T =>
+      next !== undefined ? next : old !== undefined ? old : fallback;
+    await setDoc(pubRef, {
+      ownerId: uid,
+      lawyerName: clip(
+        pick(safeUpdates.lawyerName, prev.lawyerName, 'Abogado/a'),
+        120,
+      ),
+      title: clip(pick(safeUpdates.title, prev.title, ''), 40),
+      officeName: clip(pick(safeUpdates.officeName, prev.officeName, ''), 120),
+      defaultCity: clip(pick(safeUpdates.defaultCity, prev.defaultCity, ''), 100),
+      defaultCurrency: pickCurrency(
+        pick(safeUpdates.defaultCurrency, prev.defaultCurrency as CurrencyCode, 'USD'),
+      ),
+      seededDemo: pick(safeUpdates.seededDemo, prev.seededDemo, false),
+      createdAt: prev.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Mirror sync is best-effort.
+  }
+}
+
 // Merges security fields into the profile for the verified owner only.
 // Linked (anonymous) devices get lock fields blanked so secrets never
 // leave Firestore for them.
@@ -343,25 +464,41 @@ export async function ensureUserProfile(
   uid: string,
   displayName?: string | null,
 ): Promise<UserProfile> {
+  const current = auth.currentUser;
+  const isVerifiedOwnerSession =
+    Boolean(current) && !current?.isAnonymous && current?.uid === uid;
+
+  // Linked devices (anonymous) and any non-owner session read ONLY the
+  // sanitized public profile — users/{uid} may still hold legacy lock
+  // secrets and is denied to them by the rules anyway.
+  if (!isVerifiedOwnerSession) {
+    return getPublicProfile(uid);
+  }
+
   const ref = doc(db, 'users', uid);
   try {
     const snap = await getDoc(ref);
+    let profile: UserProfile;
     if (snap.exists()) {
-      return attachSecurityProfile(uid, snap.data() as UserProfile);
+      profile = snap.data() as UserProfile;
+    } else {
+      const profilePayload = {
+        ownerId: uid,
+        lawyerName: clip(displayName || 'Abogado/a', 120),
+        title: 'Abog.',
+        officeName: 'Despacho Personal',
+        defaultCity: '',
+        defaultCurrency: 'USD' as CurrencyCode,
+        seededDemo: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(ref, profilePayload);
+      profile = { ...profilePayload } as unknown as UserProfile;
     }
-    const profilePayload = {
-      ownerId: uid,
-      lawyerName: clip(displayName || 'Abogado/a', 120),
-      title: 'Abog.',
-      officeName: 'Despacho Personal',
-      defaultCity: '',
-      defaultCurrency: 'USD' as CurrencyCode,
-      seededDemo: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(ref, profilePayload);
-    return attachSecurityProfile(uid, { ...profilePayload } as unknown as UserProfile);
+    const merged = await attachSecurityProfile(uid, profile);
+    await reconcilePublicProfile(uid, merged);
+    return merged;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
   }
@@ -421,6 +558,7 @@ export async function updateUserProfile(
 
   try {
     await updateDoc(ref, clean);
+    await syncPublicProfileUpdates(uid, safeUpdates);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
   }
